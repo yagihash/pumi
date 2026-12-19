@@ -8,12 +8,17 @@
     "instance": "pumi-runner"
   },
   "runner": {
-    "image": "ghcr.io/actions/actions-runner:latest",
+    "image": "ghcr.io/yagihash/pumi-runner:latest",
     "image_refresh_hours": 24,
     "memory": "2g",
     "cpus": "1",
     "pids_limit": 4096,
-    "exit_timeout_seconds": 60
+    "exit_timeout_seconds": 60,
+    "verify": {
+      "repository": "yagihash/pumi",
+      "signer_workflow": "yagihash/pumi/.github/workflows/runner-image.yml",
+      "source_ref": "refs/heads/main"
+    }
   },
   "max_runners": 4,
   "targets": [

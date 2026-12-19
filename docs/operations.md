@@ -351,7 +351,8 @@ gh attestation verify "oci://ghcr.io/yagihash/pumi-runner@${DIGEST}" --repo yagi
   --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-It reads the attestation from GitHub's API; `--bundle-from-oci` reads the one in the registry instead.
+It reads the attestation from GitHub's API; `--bundle-from-oci` reads the one in the registry instead. With
+`runner.verify` (below), pumi does this by itself on every pull.
 
 ### Using it on the host
 
@@ -372,6 +373,38 @@ restart. To go back, put `config.json.prev` back (and `IMAGE` in `vm-rebuild.env
 pumi's own CI (`.github/workflows/ci.yml`) counts on `gh` and `shellcheck` in this image on `pumi-small`. Before going
 back to the official image, which has neither, delete `PUMI_SMALL_RUNNER` (`gh variable delete PUMI_SMALL_RUNNER -R
 yagihash/pumi`) so that those jobs run on hosted runners, as in [Falling back to hosted runners](#falling-back-to-hosted-runners).
+
+### Verifying it in pumi
+
+With `runner.verify`, pumi starts runners only from a digest whose build provenance it verified (see the
+[README](../README.md#verifying-the-runner-image)). gh must be on the host (`gh --version`), from GitHub's package. Add
+to `runner`:
+
+```json
+"verify": {
+  "repository": "yagihash/pumi",
+  "signer_workflow": "yagihash/pumi/.github/workflows/runner-image.yml",
+  "source_ref": "refs/heads/main"
+}
+```
+
+then check and restart as above, and look for the result:
+
+```sh
+journalctl -u pumi -o cat --since -5min | grep -E '"msg":"(runner image|no verified runner image|runner started)'
+```
+
+- `runner image verified`: `digest` is the digest verified, `runner_image` what runners start from
+  (`ghcr.io/yagihash/pumi-runner@sha256:...`), `source_digest` the commit it was built from. `runner started` records
+  show the same `image`.
+- `runner image not verified; runners keep starting from the image verified before` (ERROR): a new pull failed the
+  check, or could not be checked. `error` says why (the output of gh); runners keep the digest in `runner_image`.
+- `no verified runner image; ...` (ERROR): nothing could be verified since pumi started. No runners start, and jobs wait
+  in the queue; pumi tries again after 30 seconds, then less and less often, up to every 10 minutes. Check by hand with the `gh attestation verify` above, and see that
+  the host reaches `ghcr.io`, `tuf-repo-cdn.sigstore.dev` and `tuf-repo.github.com`.
+
+gh's configuration and TUF cache are in `/var/lib/pumi/gh/`; deleting the directory is harmless (gh fetches the TUF
+metadata again). To stop verifying, remove `verify` and restart: runners then start from `runner.image` by its tag.
 
 ## Falling back to hosted runners
 
@@ -409,7 +442,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Is the VM up? | `sudo incus list pumi-runner` |
 | The containers' AppArmor profile | `sudo incus exec pumi-runner -- grep pumi-runner /sys/kernel/security/apparmor/profiles` (see [AppArmor profile of the runners](#apparmor-profile-of-the-runners)) |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
-| The runner image in use | `sudo incus exec pumi-runner -- podman images` and `runner.image` of the configuration |
+| The runner image in use | `sudo incus exec pumi-runner -- podman images --digests` and `runner.image` of the configuration; with `runner.verify`, the last `runner image verified` record of the journal (`runner_image`) |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
 | GitHub's view | the repository's Settings → Actions → Runners: the scale sets and their runners, and the jobs waiting for them |
 | How long jobs waited | `scripts/job-times.sh -R owner/name -l pumi-small -l ubuntu-latest -s 2026-12-01` |
