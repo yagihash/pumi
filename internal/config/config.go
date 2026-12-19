@@ -1,0 +1,199 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+type Config struct {
+	GitHubApp  GitHubApp `json:"github_app"`
+	Incus      Incus     `json:"incus"`
+	Runner     Runner    `json:"runner"`
+	MaxRunners int       `json:"max_runners"`
+	Targets    []Target  `json:"targets"`
+	StateDir   string    `json:"state_dir"`
+}
+
+type GitHubApp struct {
+	ClientID             string `json:"client_id"`
+	InstallationID       int64  `json:"installation_id"`
+	PrivateKeyCredential string `json:"private_key_credential"`
+	PrivateKeyFile       string `json:"private_key_file"`
+}
+
+type Incus struct {
+	Instance string `json:"instance"`
+	Command  string `json:"command"`
+}
+
+type Runner struct {
+	Image             string   `json:"image"`
+	ImageRefreshHours int      `json:"image_refresh_hours"`
+	Memory            string   `json:"memory"`
+	CPUs              string   `json:"cpus"`
+	PidsLimit         int      `json:"pids_limit"`
+	ExtraPodmanArgs   []string `json:"extra_podman_args"`
+}
+
+type Target struct {
+	Repository string   `json:"repository"`
+	ScaleSet   string   `json:"scale_set"`
+	Labels     []string `json:"labels"`
+	MinIdle    int      `json:"min_idle"`
+	MaxRunners int      `json:"max_runners"`
+}
+
+func (t Target) GitHubConfigURL() string { return "https://github.com/" + t.Repository }
+
+var (
+	repoRe     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
+	scaleSetRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+)
+
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+func Parse(b []byte) (*Config, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	if dec.More() {
+		return nil, errors.New("decode config: trailing data after the JSON object")
+	}
+	c.defaults()
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (c *Config) defaults() {
+	if c.Incus.Command == "" {
+		c.Incus.Command = "incus"
+	}
+	if c.Runner.Image == "" {
+		c.Runner.Image = "ghcr.io/actions/actions-runner:latest"
+	}
+	if c.Runner.ImageRefreshHours == 0 {
+		c.Runner.ImageRefreshHours = 24
+	}
+	if c.Runner.PidsLimit == 0 {
+		c.Runner.PidsLimit = 4096
+	}
+	if c.StateDir == "" {
+		if d := os.Getenv("STATE_DIRECTORY"); d != "" {
+			c.StateDir = strings.SplitN(d, ":", 2)[0]
+		} else {
+			c.StateDir = "/var/lib/pumi"
+		}
+	}
+}
+
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	if c.GitHubApp.ClientID == "" {
+		add("github_app.client_id is required")
+	}
+	if c.GitHubApp.InstallationID <= 0 {
+		add("github_app.installation_id is required")
+	}
+	if (c.GitHubApp.PrivateKeyCredential == "") == (c.GitHubApp.PrivateKeyFile == "") {
+		add("exactly one of github_app.private_key_credential and github_app.private_key_file must be set")
+	}
+	if n := c.GitHubApp.PrivateKeyCredential; n != "" && (strings.ContainsAny(n, "/\x00") || n == "." || n == "..") {
+		add("github_app.private_key_credential must be a credential name, not a path: %q", n)
+	}
+	if c.Incus.Instance == "" {
+		add("incus.instance is required")
+	}
+	if c.Runner.ImageRefreshHours < 0 {
+		add("runner.image_refresh_hours must not be negative")
+	}
+	if c.Runner.PidsLimit < 0 {
+		add("runner.pids_limit must not be negative")
+	}
+	for _, a := range c.Runner.ExtraPodmanArgs {
+		if !strings.HasPrefix(a, "-") {
+			add("runner.extra_podman_args must hold options only (each starting with '-'): %q", a)
+		}
+	}
+	if c.MaxRunners <= 0 {
+		add("max_runners must be at least 1")
+	}
+	if !filepath.IsAbs(c.StateDir) {
+		add("state_dir must be an absolute path: %q", c.StateDir)
+	}
+	if len(c.Targets) == 0 {
+		add("at least one target is required")
+	}
+	for i, t := range c.Targets {
+		p := fmt.Sprintf("targets[%d]", i)
+		if !repoRe.MatchString(t.Repository) {
+			add("%s.repository must be owner/name: %q", p, t.Repository)
+		}
+		if !scaleSetRe.MatchString(t.ScaleSet) {
+			add("%s.scale_set must be lower-case letters, digits and '-', at most 40: %q", p, t.ScaleSet)
+		}
+		if t.MaxRunners <= 0 {
+			add("%s.max_runners must be at least 1", p)
+		}
+		if t.MinIdle < 0 || t.MinIdle > t.MaxRunners {
+			add("%s.min_idle must be between 0 and max_runners", p)
+		}
+		for _, l := range t.Labels {
+			if l == "" || strings.ContainsAny(l, ", \t\n") {
+				add("%s.labels has an invalid label: %q", p, l)
+			}
+		}
+	}
+	sumIdle := 0
+	for _, t := range c.Targets {
+		sumIdle += t.MinIdle
+	}
+	if c.MaxRunners > 0 && sumIdle > c.MaxRunners {
+		add("the min_idle of all targets add up to %d, over max_runners %d", sumIdle, c.MaxRunners)
+	}
+	names := map[string]bool{}
+	for i, t := range c.Targets {
+		if names[t.ScaleSet] {
+			add("targets[%d].scale_set %q is used by another target; use a different name per target", i, t.ScaleSet)
+		}
+		names[t.ScaleSet] = true
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Config) PrivateKey() (string, error) {
+	path := c.GitHubApp.PrivateKeyFile
+	if n := c.GitHubApp.PrivateKeyCredential; n != "" {
+		dir := os.Getenv("CREDENTIALS_DIRECTORY")
+		if dir == "" {
+			return "", fmt.Errorf("credential %q: $CREDENTIALS_DIRECTORY is not set (run under systemd with LoadCredentialEncrypted=)", n)
+		}
+		path = filepath.Join(dir, n)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read the App's private key: %w", err)
+	}
+	if !bytes.Contains(b, []byte("PRIVATE KEY-----")) {
+		return "", errors.New("the App's private key is not in PEM format")
+	}
+	return string(b), nil
+}

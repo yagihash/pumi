@@ -1,0 +1,52 @@
+[Unit]
+Description=pumi: ephemeral GitHub Actions runners
+Documentation=https://github.com/yagihash/pumi
+Wants=network-online.target
+After=network-online.target incus.service incus.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/pumi -config /etc/pumi/config.json
+LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key
+Restart=on-failure
+RestartSec=15s
+KillMode=mixed
+TimeoutStopSec=150s
+
+User=pumi
+Group=pumi
+SupplementaryGroups=incus-admin
+StateDirectory=pumi
+StateDirectoryMode=0700
+Environment=INCUS_CONF=%S/pumi/incus-cli
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

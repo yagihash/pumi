@@ -1,0 +1,26 @@
+{
+  "github_app": {
+    "client_id": "Iv23likxSOYMQHSL0Bpk",
+    "installation_id": 194926964,
+    "private_key_credential": "github-app-key"
+  },
+  "incus": {
+    "instance": "pumi-runner"
+  },
+  "runner": {
+    "image": "ghcr.io/actions/actions-runner:latest",
+    "image_refresh_hours": 24,
+    "memory": "2g",
+    "cpus": "1",
+    "pids_limit": 4096
+  },
+  "max_runners": 4,
+  "targets": [
+    {
+      "repository": "yagihash/rivus",
+      "scale_set": "tuna-test",
+      "min_idle": 0,
+      "max_runners": 2
+    }
+  ]
+}

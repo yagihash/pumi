@@ -1,0 +1,80 @@
+# pumi
+
+pumi herds ephemeral GitHub Actions runners on a self-hosted machine.
+
+It runs [runner scale sets](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners-with-actions-runner-controller/about-actions-runner-controller)
+with the [actions/scaleset](https://github.com/actions/scaleset) client. Its runners are podman containers inside one Incus VM,
+each used for one job and then removed. One process serves several repositories (one scale set each), with a cap of its own per
+repository and one cap for all of them.
+
+```
+GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
+                                        │ incus exec (vsock)
+                                        ▼
+                                   Runner VM (Incus)
+                                     podman: one container per runner, --userns=auto, no capabilities
+```
+
+## Isolation
+
+- A job runs in a container of its own, started for it and removed after it (JIT runner, `--rm`).
+- Containers are unprivileged: a user namespace of their own (`--userns=auto`), no capabilities, `no-new-privileges` (no sudo),
+  seccomp and AppArmor, pid, memory and CPU limits.
+- The containers live in a VM, not on the host. The host reaches the VM only through `incus exec` (vsock); the VM has no
+  network path to the host other than DHCP and DNS on incusbr0.
+- Network: the host's firewall lets the VM out to public addresses only; the VM's own firewall (`deploy/vm/provision.sh`) keeps
+  containers away from the VM itself and from every non-public address.
+- The GitHub App key is on the host only, sealed with the TPM2 (`systemd-creds`), and given to pumi alone by systemd.
+- pumi listens on nothing.
+
+Not covered: containers on the same bridge can reach each other while they run. Run only jobs you would run on a hosted
+runner, and keep jobs that use secrets or OIDC on hosted runners. For public repositories, require approval for workflows from
+all outside contributors: a pull request from a fork can change the workflow, `runs-on` included.
+
+## Configuration
+
+See [`deploy/config.example.json`](deploy/config.example.json). A workflow uses a scale set by its name:
+
+```yaml
+jobs:
+  test:
+    runs-on: tuna-test
+```
+
+| field | meaning |
+|---|---|
+| `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories. The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
+| `incus.instance` | The Runner VM. |
+| `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. |
+| `max_runners` | The cap for all targets together: idle and busy containers. |
+| `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
+
+## Setup
+
+1. The Runner VM, prepared with [`deploy/vm/provision.sh`](deploy/vm/provision.sh) (it can be run again):
+   ```
+   sudo incus init images:ubuntu/26.04/cloud pumi-runner --vm -c limits.cpu=4 -c limits.memory=10GiB \
+     -c security.secureboot=true -c boot.autostart=true -d root,size=40GiB
+   sudo incus start pumi-runner
+   sudo incus exec pumi-runner -- cloud-init status --wait
+   sudo incus exec pumi-runner -- sh < deploy/vm/provision.sh
+   ```
+   Containers may reach DNS only at the VM's default gateway (incusbr0). To use another address, pass
+   `--env HOST_DNS=<address>` to `incus exec`.
+2. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`
+3. The App key, sealed with the TPM2, then delete the PEM:
+   `systemd-creds encrypt --with-key=tpm2 --name=github-app-key key.pem /etc/credstore.encrypted/pumi-github-app-key`
+4. `/etc/pumi/config.json`, the binary in `/usr/local/bin/pumi`, and [`deploy/pumi.service`](deploy/pumi.service).
+   `pumi -config /etc/pumi/config.json -check` validates the configuration.
+5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
+
+On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
+directory). A restart of pumi therefore cuts off the jobs that were running.
+
+## Build
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o pumi ./cmd/pumi
+```
+
+Releases are made by tagpr; `.github/workflows/release.yml` builds, attests and publishes the binaries (immutable releases).
