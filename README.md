@@ -28,6 +28,9 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
   between two ports of podman's bridge). [`deploy/vm/check-isolation.sh`](deploy/vm/check-isolation.sh) checks this in
   the VM, and CI runs it on a hosted runner.
 - The GitHub App key is on the host only, sealed with the TPM2 (`systemd-creds`), and given to pumi alone by systemd.
+- With `runner.verify`, runners start only from an image whose build provenance pumi verified, by its digest (see
+  [Verifying the runner image](#verifying-the-runner-image)). A tag of a registry can be moved to other contents; a
+  digest cannot.
 - pumi listens on nothing.
 
 Not covered: containers on the same bridge can reach each other while they run. Run only jobs you would run on a hosted
@@ -49,6 +52,7 @@ jobs:
 | `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories. The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
 | `incus.instance` | The Runner VM. |
 | `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
+| `runner.verify` | Optional. pumi verifies the build provenance of each image it pulls, and starts runners only from a digest it verified (see [Verifying the runner image](#verifying-the-runner-image)): `repository` (owner/name that built the image), `signer_workflow` (owner/name/.github/workflows/<file>), `source_ref` (optional, such as `refs/heads/main`), `command` (gh, default `gh` in `$PATH`). Without it, runners start from `image` by its tag, unverified, as for the official image, which has no attestation. |
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
 | `auto_targets` | A target for every repository the App is installed on (see below): `enabled`, `scale_set` (default `pumi-small`), `labels`, `min_idle` (default 0), `max_runners`, `exclude` (owner/name), `refresh_minutes` (default 10). |
@@ -101,6 +105,7 @@ to more than `max_runners` (the shared cap still holds; some targets then get fe
 3. The App key, sealed with the TPM2, then delete the PEM:
    `systemd-creds encrypt --with-key=tpm2 --name=github-app-key key.pem /etc/credstore.encrypted/pumi-github-app-key`
 4. `/etc/pumi/config.json`, the binary in `/usr/local/bin/pumi`, and [`deploy/pumi.service`](deploy/pumi.service).
+   With `runner.verify`, [gh](https://github.com/cli/cli#installation) (GitHub's own package; Ubuntu's is too old) on the host.
    `pumi -config /etc/pumi/config.json -check` validates the configuration.
 5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
@@ -151,6 +156,33 @@ Renovate updates the base image (its tag and digest in `FROM`), and merges minor
 the release. The runner does not update itself, and GitHub stops giving jobs to runners some weeks after a newer release:
 the job `runner-version` of the workflow fails when the pinned runner is behind a release older than 14 days (a Renovate
 PR left waiting, a major update), and the weekly run makes this show up as a failed run. shellcheck and yq are updated by hand, with their sha256.
+
+## Verifying the runner image
+
+With `runner.verify`, pumi takes in the runner image this way, on start and every `image_refresh_hours`:
+
+1. `podman pull` `runner.image` in the Runner VM, and read the digest of the registry's manifest it pulled
+   (`podman image inspect --format '{{.Digest}}'`; for a multi-platform image, the digest of its index too).
+2. On the host, verify the build provenance of that digest with `gh attestation verify oci://<repository>@<digest>
+   --bundle-from-oci --repo <repository> --signer-workflow <signer_workflow> --deny-self-hosted-runners
+   [--source-ref <source_ref>]`, and check the repository, the workflow, the runner and the ref again in what gh reports.
+3. If it passes, tag the image `<repository>:pumi-verified` in the VM (so that it keeps a name, and podman still finds
+   it by digest, after `latest` moves on), and start the runners from then on from `<repository>@<digest>`
+   (`--pull=never` as before). The log says `runner image verified`, with the digest and the commit it was built from.
+4. If it fails, the new image is not used: runners keep starting from the digest verified before, and the log says
+   `runner image not verified` at ERROR. If no image has been verified since pumi started, pumi starts no runners (jobs
+   wait in the queue), logs `no verified runner image` at ERROR, and tries again after 30 seconds, then twice as long
+   each time, up to every 10 minutes.
+
+gh reads the attestation from the registry (`--bundle-from-oci`), where `runner-image.yml` pushes it beside the image,
+and Sigstore's trusted roots through their TUF repositories. It wants a GitHub token although it reads nothing with it:
+pumi gives it a token of the App's installation with the metadata permission only. gh keeps its configuration and the
+TUF cache in `<state_dir>/gh`, as the unit's sandbox hides the home directory.
+
+pumi calls gh rather than verifying in itself with [sigstore-go](https://github.com/sigstore/sigstore-go): gh is what
+checks the releases of pumi on the host already (with the same flags), and GitHub keeps its rules for its attestations
+up to date; sigstore-go would add some 60 modules to pumi, and go-licenses, as the release runs it, finds no license for
+some of their packages (in-toto's, cyberphone's json-canonicalization) and fails.
 
 ## Measuring
 

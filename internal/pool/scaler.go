@@ -67,6 +67,8 @@ type Scaler struct {
 	capacity   *Capacity
 	log        *slog.Logger
 	now        func() time.Time
+	// images tells the image runners start from: runner.image, or the digest verified last with runner.verify.
+	images ImageSource
 
 	exitTimeout time.Duration
 	// waitRetry is how long pumi waits before it tries again a wait for a runner to exit that failed.
@@ -111,6 +113,7 @@ func NewScaler(target config.Target, runner config.Runner, scaleSetID int, clien
 		target: target, runner: runner, scaleSetID: scaleSetID,
 		client: client, rt: rt, store: store, capacity: capacity, log: log,
 		now:         time.Now,
+		images:      fixedImage(runner.Image),
 		exitTimeout: exitTimeout,
 		waitRetry:   5 * time.Second,
 		drainCtx:    drainCtx, stopDrains: stopDrains,
@@ -184,6 +187,12 @@ func (s *Scaler) ensure(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		image, ok := s.images.Current()
+		if !ok {
+			// The manager logs the error of the verification; this repeats on every reconcile.
+			s.log.Debug("no verified runner image; not starting runners", "have", len(s.runners), "want", s.desiredLocked())
+			return
+		}
 		if !s.capacity.TryAcquire() {
 			if s.capBlockedSince.IsZero() {
 				s.capDenied++
@@ -193,7 +202,7 @@ func (s *Scaler) ensure(ctx context.Context) {
 			return
 		}
 		s.endCapWaitLocked()
-		if err := s.startLocked(ctx); err != nil {
+		if err := s.startLocked(ctx, image); err != nil {
 			s.capacity.Abandon()
 			s.log.Error("start runner", "error", err)
 			return
@@ -248,7 +257,7 @@ func randomSuffix() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Scaler) startLocked(ctx context.Context) error {
+func (s *Scaler) startLocked(ctx context.Context, image string) error {
 	name := s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
 	begin := s.now()
 	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
@@ -267,7 +276,7 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 		return fmt.Errorf("record runner: %w", err)
 	}
 	spec := podman.Spec{
-		Name: name, Target: s.target.ID(), ScaleSet: s.target.ScaleSet, Repository: s.target.Repository, Image: s.runner.Image,
+		Name: name, Target: s.target.ID(), ScaleSet: s.target.ScaleSet, Repository: s.target.Repository, Image: image,
 		Memory: s.runner.Memory, CPUs: s.runner.CPUs, PidsLimit: s.runner.PidsLimit, Extra: s.runner.ExtraPodmanArgs,
 		JITConfig: jit.EncodedJITConfig,
 	}
@@ -287,7 +296,7 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 	}
 	end := s.now()
 	s.runners[name] = &runnerInfo{id: id, started: end}
-	s.log.Info("runner started", "runner", name, "runner_id", id, "runners", len(s.runners), "shared_used", s.capacity.Used(),
+	s.log.Info("runner started", "runner", name, "runner_id", id, "image", image, "runners", len(s.runners), "shared_used", s.capacity.Used(),
 		"startup_ms", end.Sub(begin).Milliseconds(), "jit_ms", jitDone.Sub(begin).Milliseconds(), "podman_run_ms", end.Sub(podmanBegin).Milliseconds())
 	return nil
 }
