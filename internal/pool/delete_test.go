@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -128,6 +129,29 @@ func TestDeleteScaleSet(t *testing.T) {
 			}
 			if tt.f.releasedAfter != len(tt.f.deleted) {
 				t.Fatalf("released before the delete")
+			}
+		})
+	}
+}
+
+func TestSessionGone(t *testing.T) {
+	expired := errors.New("GitHub.Actions.Runtime.WebApi.RunnerScaleSetSessionExpiredException, GitHub.Actions.Runtime.WebApi: The session identifier 1 is not valid.")
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "expired after the delete", err: fmt.Errorf("%w: request DELETE failed: unexpected status code 400 Bad Request: %w", scaleset.BadRequestError, expired), want: true},
+		{name: "not found", err: fmt.Errorf("%w: request DELETE failed", scaleset.NotFoundError), want: true},
+		{name: "other bad request", err: fmt.Errorf("%w: request DELETE failed: InvalidRequestException", scaleset.BadRequestError)},
+		{name: "expired without 400", err: fmt.Errorf("unexpected status code 500: %w", expired)},
+		{name: "conflict", err: fmt.Errorf("%w: request DELETE failed", scaleset.ConflictError)},
+		{name: "network", err: errors.New("connection refused")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sessionGone(tt.err); got != tt.want {
+				t.Fatalf("sessionGone(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}

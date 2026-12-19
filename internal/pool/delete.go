@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/actions/scaleset"
 
@@ -130,9 +131,10 @@ func (c *clientDeleter) RegisteredRunners(ctx context.Context, ss *scaleset.Runn
 		}
 		return 0, false, nil, fmt.Errorf("open a message session: %w", err)
 	}
+	// The session is held through the delete, and closed only after it, so that no listener takes the scale set
+	// between the check and the delete. The delete removes the session with the scale set, so the close then fails.
 	release := func() {
-		// After the delete the session is gone with the scale set.
-		if err := session.Close(context.WithoutCancel(ctx)); err != nil && !errors.Is(err, scaleset.NotFoundError) {
+		if err := session.Close(context.WithoutCancel(ctx)); err != nil && !sessionGone(err) {
 			c.log.Warn("close the message session", "error", err)
 		}
 	}
@@ -144,4 +146,14 @@ func (c *clientDeleter) RegisteredRunners(ctx context.Context, ss *scaleset.Runn
 		return 0, false, release, nil
 	}
 	return stats.TotalRegisteredRunners, true, release, nil
+}
+
+// sessionGone tells whether err from closing a message session says that the session no longer exists. After the scale
+// set is deleted GitHub answers 400 with RunnerScaleSetSessionExpiredException; scaleset does not export the exception,
+// so its name is matched in the message.
+func sessionGone(err error) bool {
+	if errors.Is(err, scaleset.NotFoundError) {
+		return true
+	}
+	return errors.Is(err, scaleset.BadRequestError) && strings.Contains(err.Error(), "RunnerScaleSetSessionExpiredException")
 }
