@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -172,5 +174,36 @@ func (r *Runtime) RemoveAll(ctx context.Context) ([]string, error) {
 
 func (r *Runtime) Pull(ctx context.Context, image string) error {
 	_, err := r.podman(ctx, nil, "pull", "--quiet", image)
+	return err
+}
+
+var digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// Digests returns the digests in the registry of the local image (sha256:<hex>): first the digest of the manifest it
+// was pulled by, then the others podman knows for it in repository, such as the digest of the index (manifest list)
+// of a multi-platform image.
+func (r *Runtime) Digests(ctx context.Context, image, repository string) ([]string, error) {
+	out, err := r.podman(ctx, nil, "image", "inspect", "--format", "{{.Digest}}{{range .RepoDigests}}\n{{.}}{{end}}", image)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	first := strings.TrimSpace(lines[0])
+	if !digestRe.MatchString(first) {
+		return nil, fmt.Errorf("unexpected digest of %s: %q", image, first)
+	}
+	digests := []string{first}
+	for _, l := range lines[1:] {
+		repo, d, ok := strings.Cut(strings.TrimSpace(l), "@")
+		if ok && repo == repository && digestRe.MatchString(d) && !slices.Contains(digests, d) {
+			digests = append(digests, d)
+		}
+	}
+	return digests, nil
+}
+
+// Tag adds the name tag to the local image.
+func (r *Runtime) Tag(ctx context.Context, image, tag string) error {
+	_, err := r.podman(ctx, nil, "tag", image, tag)
 	return err
 }

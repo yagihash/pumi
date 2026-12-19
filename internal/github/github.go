@@ -64,10 +64,23 @@ type App struct {
 	userAgent      string
 	now            func() time.Time
 
-	mu      sync.Mutex
+	mu       sync.Mutex
+	read     cachedToken
+	metadata cachedToken
+}
+
+type cachedToken struct {
 	token   string
 	expires time.Time
 }
+
+// The permissions pumi asks the tokens of the installation for.
+var (
+	// readPermissions are what pumi reads with the API; the scaleset client gets tokens of its own for the rest.
+	readPermissions = []byte(`{"permissions":{"administration":"read","metadata":"read"}}`)
+	// metadataPermissions are the least a token can have, for a command that wants a token but reads public data.
+	metadataPermissions = []byte(`{"permissions":{"metadata":"read"}}`)
+)
 
 // NewApp returns the installation installationID of the App clientID, with the PEM private key of the App.
 // baseURL is DefaultBaseURL unless a test serves the API.
@@ -99,30 +112,38 @@ func (a *App) jwt() (string, error) {
 
 // installationToken returns a token of the installation, limited to reading. It is kept until shortly before it expires.
 func (a *App) installationToken(ctx context.Context) (string, error) {
+	return a.cachedToken(ctx, &a.read, readPermissions)
+}
+
+// MetadataToken returns a token of the installation with the metadata permission only, which reads nothing beyond
+// public data. It is for gh, which refuses to run without a token. It is kept until shortly before it expires.
+func (a *App) MetadataToken(ctx context.Context) (string, error) {
+	return a.cachedToken(ctx, &a.metadata, metadataPermissions)
+}
+
+func (a *App) cachedToken(ctx context.Context, c *cachedToken, permissions []byte) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.token != "" && a.now().Add(tokenMargin).Before(a.expires) {
-		return a.token, nil
+	if c.token != "" && a.now().Add(tokenMargin).Before(c.expires) {
+		return c.token, nil
 	}
 	j, err := a.jwt()
 	if err != nil {
 		return "", fmt.Errorf("sign the App's JWT: %w", err)
 	}
-	// Ask only for what pumi reads with it; the scaleset client gets tokens of its own for the rest.
-	body := []byte(`{"permissions":{"administration":"read","metadata":"read"}}`)
 	var out struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	path := fmt.Sprintf("/app/installations/%d/access_tokens", a.installationID)
-	if _, err := a.do(ctx, http.MethodPost, path, "Bearer "+j, body, http.StatusCreated, &out); err != nil {
+	if _, err := a.do(ctx, http.MethodPost, path, "Bearer "+j, permissions, http.StatusCreated, &out); err != nil {
 		return "", fmt.Errorf("installation token: %w", err)
 	}
 	if out.Token == "" {
 		return "", errors.New("installation token: empty token in the response")
 	}
-	a.token, a.expires = out.Token, out.ExpiresAt
-	return a.token, nil
+	c.token, c.expires = out.Token, out.ExpiresAt
+	return c.token, nil
 }
 
 func (a *App) get(ctx context.Context, path string, v any) error {
