@@ -69,6 +69,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 
 	clients := map[string]*scaleset.Client{}
+	regClients := map[string]RegistrationClient{}
 	for _, t := range m.cfg.Targets {
 		repo := strings.ToLower(t.Repository)
 		if _, ok := clients[repo]; ok {
@@ -87,6 +88,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			return fmt.Errorf("client for %s: %w", t.Repository, err)
 		}
 		clients[repo] = c
+		regClients[repo] = c
 	}
 
 	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
@@ -94,9 +96,10 @@ func (m *Manager) Run(ctx context.Context) error {
 		return fmt.Errorf("pull runner image: %w", err)
 	}
 
-	m.sweep(ctx, clients)
+	m.sweep(ctx, regClients)
 
 	runs := make([]*targetRun, 0, len(m.cfg.Targets))
+	scalers := make([]*Scaler, 0, len(m.cfg.Targets))
 	for _, t := range m.cfg.Targets {
 		c := clients[strings.ToLower(t.Repository)]
 		ss, err := ensureScaleSet(ctx, c, t)
@@ -109,6 +112,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			t: t, client: c, scaleSet: ss, log: log,
 			scaler: NewScaler(t, m.cfg.Runner, ss.ID, c, m.rt, m.store, m.cap, log),
 		})
+		scalers = append(scalers, runs[len(runs)-1].scaler)
 	}
 
 	var wg sync.WaitGroup
@@ -117,6 +121,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		wg.Go(func() { m.reconcileLoop(ctx, r) })
 	}
 	wg.Go(func() { m.refreshImage(ctx) })
+	wg.Go(func() { m.retryLeftoversLoop(ctx, scalers, regClients) })
 	wg.Wait()
 
 	m.log.Info("shutting down: removing runners")
@@ -173,32 +178,27 @@ func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*
 	return ss, nil
 }
 
-func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client) {
+func (m *Manager) sweep(ctx context.Context, clients map[string]RegistrationClient) {
 	names, err := m.rt.RemoveAll(ctx)
 	if err != nil {
 		m.log.Warn("sweep: remove containers", "error", err)
 	} else if len(names) > 0 {
 		m.log.Info("sweep: removed containers", "names", names)
 	}
-	recs, err := m.store.List()
-	if err != nil {
-		m.log.Warn("sweep: read records", "error", err)
-	}
-	for _, r := range recs {
-		c := clients[strings.ToLower(r.Repository)]
-		if c != nil && r.RunnerID != 0 {
-			err := c.RemoveRunner(ctx, int64(r.RunnerID))
-			if err != nil && !errors.Is(err, scaleset.NotFoundError) && !errors.Is(err, scaleset.RunnerNotFoundError) {
-				m.log.Warn("sweep: remove registration", "runner", r.Name, "runner_id", r.RunnerID, "error", err)
-				continue
-			}
-		} else if c == nil {
-			m.log.Warn("sweep: no target for the repository of a recorded runner; its registration is left (GitHub removes offline runners later)", "runner", r.Name, "repository", r.Repository)
+	retryLeftovers(ctx, m.store, nil, clients, time.Now(), 0, m.log.With("phase", "sweep"))
+}
+
+func (m *Manager) retryLeftoversLoop(ctx context.Context, scalers []*Scaler, clients map[string]RegistrationClient) {
+	t := time.NewTicker(leftoverInterval)
+	defer t.Stop()
+	log := m.log.With("phase", "retry")
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
 		}
-		if err := m.store.Delete(r.Name); err != nil {
-			m.log.Warn("sweep: delete record", "runner", r.Name, "error", err)
-		}
-		m.log.Info("sweep: removed runner left behind", "runner", r.Name, "runner_id", r.RunnerID)
+		retryLeftovers(ctx, m.store, scalers, clients, time.Now(), leftoverMinAge, log)
 	}
 }
 

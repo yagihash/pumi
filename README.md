@@ -69,7 +69,8 @@ jobs:
 5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
-directory). A restart of pumi therefore cuts off the jobs that were running.
+directory). A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
+minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
 
 ## Build
 

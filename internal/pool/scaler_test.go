@@ -96,6 +96,16 @@ func (f *fakeStore) Put(r state.Runner) error {
 	return nil
 }
 
+func (f *fakeStore) List() ([]state.Runner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]state.Runner, 0, len(f.recs))
+	for _, r := range f.recs {
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func (f *fakeStore) Delete(name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
