@@ -108,6 +108,19 @@ jobs:
           cache: false
       - run: scripts/build-release-archives.sh 0.0.0-check
 
+  shellcheck:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck deploy/vm/*.sh scripts/*.sh
+
   # The Runner VM's firewall on a hosted runner: provision.sh as in the VM, then two containers probe each other.
   vm-isolation:
     needs: changes
@@ -159,7 +172,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, go, release-build, vm-isolation, check-actions-security]
+    needs: [changes, go, release-build, shellcheck, vm-isolation, check-actions-security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

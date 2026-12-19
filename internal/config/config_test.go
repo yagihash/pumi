@@ -117,3 +117,55 @@ func TestHasTarget(t *testing.T) {
 		}
 	}
 }
+
+const autoOnly = `{
+  "github_app": {"client_id": "Iv23abc", "installation_id": 1, "private_key_credential": "github-app-key"},
+  "incus": {"instance": "pumi-runner"},
+  "max_runners": 4,
+  "state_dir": "/var/lib/pumi",
+  "auto_targets": {"enabled": true, "max_runners": 2, "exclude": ["yagihash/secret"]}
+}`
+
+func TestAutoTargetsDefaults(t *testing.T) {
+	c, err := Parse([]byte(autoOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := c.AutoTargets
+	if a.ScaleSet != "pumi-small" || a.RefreshMinutes != 10 || a.MinIdle != 0 {
+		t.Fatalf("defaults not applied: %+v", a)
+	}
+	if !a.Excluded("YagiHash/Secret") || a.Excluded("yagihash/pumi") {
+		t.Fatal("Excluded does not compare owner/name without regard to case")
+	}
+	got := a.Target("yagihash/pumi")
+	if got.Repository != "yagihash/pumi" || got.ScaleSet != "pumi-small" || got.MaxRunners != 2 {
+		t.Fatalf("Target = %+v", got)
+	}
+}
+
+func TestAutoTargetsErrors(t *testing.T) {
+	cases := map[string]string{
+		"no max_runners":    strings.Replace(autoOnly, `"max_runners": 2, `, ``, 1),
+		"min over max":      strings.Replace(autoOnly, `"max_runners": 2`, `"max_runners": 2, "min_idle": 3`, 1),
+		"bad scale set":     strings.Replace(autoOnly, `"max_runners": 2`, `"max_runners": 2, "scale_set": "Pumi Small"`, 1),
+		"bad exclude":       strings.Replace(autoOnly, `"yagihash/secret"`, `"secret"`, 1),
+		"bad refresh":       strings.Replace(autoOnly, `"max_runners": 2`, `"max_runners": 2, "refresh_minutes": -1`, 1),
+		"not enabled":       strings.Replace(autoOnly, `"enabled": true`, `"enabled": false`, 1),
+		"no targets at all": strings.Replace(autoOnly, `"auto_targets": {"enabled": true, "max_runners": 2, "exclude": ["yagihash/secret"]}`, `"auto_targets": {}`, 1),
+	}
+	// The targets take all of max_runners (4) with their min_idle, which leaves no room for that of an auto target.
+	cases["auto idle over cap"] = strings.Replace(strings.Replace(valid, `"max_runners": 3}`, `"min_idle": 3, "max_runners": 3}`, 1), `"state_dir"`, `"auto_targets": {"enabled": true, "min_idle": 1, "max_runners": 1}, "state_dir"`, 1)
+	for name, in := range cases {
+		if _, err := Parse([]byte(in)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestAutoTargetsWithTargets(t *testing.T) {
+	in := strings.Replace(valid, `"state_dir"`, `"auto_targets": {"enabled": true, "min_idle": 0, "max_runners": 1}, "state_dir"`, 1)
+	if _, err := Parse([]byte(in)); err != nil {
+		t.Fatal(err)
+	}
+}

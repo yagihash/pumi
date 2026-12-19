@@ -1,0 +1,13 @@
+[Unit]
+Description=pumi: rebuild the Runner VM every week
+Documentation=https://github.com/yagihash/pumi
+
+[Timer]
+# Early on Sunday, when few jobs come, and done before unattended-upgrades (03:30, with a reboot at 04:00 if needed).
+OnCalendar=Sun *-*-* 01:30:00
+RandomizedDelaySec=15min
+# A missed run is not made up at boot: it would come at any hour.
+Persistent=no
+
+[Install]
+WantedBy=timers.target

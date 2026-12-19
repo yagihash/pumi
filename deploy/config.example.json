@@ -28,5 +28,13 @@
       "min_idle": 0,
       "max_runners": 1
     }
-  ]
+  ],
+  "auto_targets": {
+    "enabled": true,
+    "scale_set": "pumi-small",
+    "min_idle": 0,
+    "max_runners": 2,
+    "exclude": ["yagihash/some-repo"],
+    "refresh_minutes": 10
+  }
 }
