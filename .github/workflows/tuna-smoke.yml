@@ -1,0 +1,27 @@
+name: tuna-smoke
+
+# A smoke test of the tuna-test runner scale set (pumi on tuna). Runs only on a push to a tuna-test/** branch.
+on:
+  push:
+    branches: ["tuna-test/**"]
+
+permissions: {}
+
+jobs:
+  hello:
+    runs-on: tuna-test
+    timeout-minutes: 5
+    steps:
+      - name: Where am I
+        run: |
+          id; uname -r; nproc; free -h; df -h /home/runner
+          cat /proc/self/uid_map
+      - name: Network
+        run: |
+          curl -sS -o /dev/null -w 'api.github.com %{http_code}\n' https://api.github.com
+          (curl -sS -m 3 -o /dev/null http://192.168.11.1 && echo "LAN REACHABLE") || echo "LAN blocked"
+          (curl -sS -m 3 -o /dev/null http://10.218.0.1 && echo "HOST REACHABLE") || echo "host blocked"
+      - name: Privileges
+        run: |
+          (sudo -n true 2>/dev/null && echo "SUDO WORKS") || echo "sudo blocked"
+          grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status
