@@ -293,7 +293,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Load and waits, every minute | `journalctl -u pumi -o cat --since -10min \| grep '"msg":"stats'` (see [Measuring](../README.md#measuring)) |
 | Does the key decrypt? | `sudo systemd-creds decrypt --name=github-app-key /etc/credstore.encrypted/pumi-github-app-key - >/dev/null && echo OK` |
 | Is the configuration valid? | `sudo /usr/local/bin/pumi -config /etc/pumi/config.json -check` |
-| Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `pumi-<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
+| Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
 | Is the VM up? | `sudo incus list pumi-runner` |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |

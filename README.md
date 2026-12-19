@@ -56,7 +56,7 @@ jobs:
 A target is the pair of `repository` and `scale_set`. Targets of different repositories may use the same `scale_set`, so
 workflows of several repositories can all say `runs-on: tuna-gate`; within one repository (compared without regard to case),
 each `scale_set` must be different. pumi tells targets apart by an ID, the first 8 hex digits of
-`sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `pumi-<scale_set>-<ID>-<random>`, and the
+`sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `<scale_set>-<ID>-<random>`, and the
 containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repository`.
 
 ### Auto targets

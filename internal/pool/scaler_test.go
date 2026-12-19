@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
+	"regexp"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -473,13 +474,11 @@ func TestSameScaleSetInTwoRepositories(t *testing.T) {
 	if nameA == "" || nameB == "" {
 		t.Fatalf("containers not labelled with their target: %v", rt.targets)
 	}
-	for _, n := range []string{nameA, nameB} {
-		if len(n) > 64 || !strings.HasPrefix(n, "pumi-gate-") {
-			t.Errorf("runner name %q", n)
+	for n, id := range map[string]string{nameA: ta.ID(), nameB: tb.ID()} {
+		want := regexp.MustCompile(`^gate-` + id + `-[0-9a-f]{8}$`)
+		if len(n) > 64 || !want.MatchString(n) {
+			t.Errorf("runner name %q, want gate-%s-<8 hex digits>", n, id)
 		}
-	}
-	if !strings.Contains(nameA, "-"+ta.ID()+"-") || !strings.Contains(nameB, "-"+tb.ID()+"-") {
-		t.Fatalf("names %q, %q lack the target ID", nameA, nameB)
 	}
 	if st.recs[nameA].Repository != "o/a" || st.recs[nameB].Repository != "o/b" {
 		t.Fatalf("records = %v", st.recs)
@@ -513,11 +512,16 @@ func TestSameScaleSetInTwoRepositories(t *testing.T) {
 func TestSweepRemovesRunnersOfTheOldNaming(t *testing.T) {
 	rt := newFakeRuntime()
 	st := &fakeStore{recs: map[string]state.Runner{}}
+	// pumi-<scale_set>-<random>, pumi-<scale_set>-<ID>-<random> and the current <scale_set>-<ID>-<random>:
+	// sweep goes by label and record, not by name, so all of them go.
 	rt.containers["pumi-gate-0a1b2c3d"] = true
 	rt.containers["pumi-gate-1234abcd-0a1b2c3d"] = true
 	rt.targets["pumi-gate-1234abcd-0a1b2c3d"] = "1234abcd"
+	rt.containers["gate-1234abcd-4e5f6a7b"] = true
+	rt.targets["gate-1234abcd-4e5f6a7b"] = "1234abcd"
 	st.recs["pumi-gate-0a1b2c3d"] = state.Runner{Name: "pumi-gate-0a1b2c3d", Repository: "O/A", ScaleSet: "gate", RunnerID: 3}
 	st.recs["pumi-gate-1234abcd-0a1b2c3d"] = state.Runner{Name: "pumi-gate-1234abcd-0a1b2c3d", Repository: "o/b", ScaleSet: "gate", RunnerID: 4}
+	st.recs["gate-1234abcd-4e5f6a7b"] = state.Runner{Name: "gate-1234abcd-4e5f6a7b", Repository: "o/b", ScaleSet: "gate", RunnerID: 5}
 	ca, cb := &fakeClient{}, &fakeClient{}
 	m := &Manager{rt: rt, store: st, log: discardLog()}
 
@@ -528,7 +532,8 @@ func TestSweepRemovesRunnersOfTheOldNaming(t *testing.T) {
 	if len(rt.containers) != 0 || len(st.recs) != 0 {
 		t.Fatalf("left behind: containers=%v records=%v", rt.containers, st.recs)
 	}
-	if len(ca.removed) != 1 || ca.removed[0] != 3 || len(cb.removed) != 1 || cb.removed[0] != 4 {
+	slices.Sort(cb.removed)
+	if len(ca.removed) != 1 || ca.removed[0] != 3 || !slices.Equal(cb.removed, []int64{4, 5}) {
 		t.Fatalf("registrations removed: a=%v b=%v", ca.removed, cb.removed)
 	}
 }

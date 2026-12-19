@@ -109,3 +109,31 @@ func TestRetryLeftoverEdgeCases(t *testing.T) {
 		t.Fatalf("removed=%v", c.removed)
 	}
 }
+
+func TestRetryRemovesRecordsOfThePreviousNaming(t *testing.T) {
+	capacity := NewCapacity(3)
+	target := config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}
+	s, c, _, st := newTestScaler(t, target, capacity)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	current := firstName(st)
+	old := state.Runner{Name: "pumi-a-" + target.ID() + "-0a1b2c3d", Repository: "o/r", ScaleSet: "a", RunnerID: 60, CreatedAt: now.Add(-time.Hour)}
+	if err := st.Put(old); err != nil {
+		t.Fatal(err)
+	}
+
+	retryLeftovers(ctx, st, []*Scaler{s}, map[string]RegistrationClient{"o/r": c}, now.Add(leftoverMinAge), leftoverMinAge, discard)
+	if _, ok := st.recs[old.Name]; ok {
+		t.Fatal("the record of a runner with the previous name was kept")
+	}
+	if _, ok := st.recs[current]; !ok {
+		t.Fatalf("the record of the running runner %q was removed", current)
+	}
+	if len(c.removed) != 1 || c.removed[0] != 60 {
+		t.Fatalf("removed=%v, want only runner 60", c.removed)
+	}
+}
