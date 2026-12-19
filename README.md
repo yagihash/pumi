@@ -79,6 +79,47 @@ directory), whatever naming an earlier version used. If it cannot remove the con
 again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
 minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
 
+## Rebuilding the Runner VM
+
+Containers are removed after each job, but the VM (its image store, logs and packages) stays. So that a VM spoiled by an
+escape from a container does not stay long, [`deploy/vm/rebuild.sh`](deploy/vm/rebuild.sh) builds a new one, and
+[`deploy/pumi-vm-rebuild.timer`](deploy/pumi-vm-rebuild.timer) runs it early on Sundays (01:30 to 01:45), away from
+unattended-upgrades (03:30, and a reboot at 04:00).
+
+1. It builds `pumi-runner-next` beside the Runner VM and prepares it with `provision.sh`, while pumi goes on. If this fails,
+   it deletes `pumi-runner-next` and leaves the Runner VM and pumi as they are.
+2. It stops pumi (jobs that are running are cut off), stops the Runner VM and renames it to `pumi-runner-old`, renames
+   `pumi-runner-next` to `pumi-runner`, starts it and checks it again. If this fails, the old VM gets its name back and is
+   started again, and so is pumi.
+3. It starts pumi (if it was running or is enabled) and deletes `pumi-runner-old`.
+
+Pumi's configuration is not changed: the VM keeps its name. If `pumi-runner-old` is left (the rebuild was killed while it
+switched VMs), later rebuilds refuse to run until it is deleted or renamed by hand.
+
+To install:
+
+```sh
+sudo install -D -m 0755 deploy/vm/rebuild.sh /usr/local/lib/pumi/rebuild.sh
+sudo install -D -m 0644 deploy/vm/provision.sh /usr/local/lib/pumi/provision.sh
+sudo install -m 0644 deploy/pumi-vm-rebuild.service deploy/pumi-vm-rebuild.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pumi-vm-rebuild.timer
+```
+
+The VM is made as in Setup. To change it, write `/etc/pumi/vm-rebuild.env` (the names are listed at the top of
+`rebuild.sh`), for example:
+
+```sh
+VM_CPU=8
+VM_MEMORY=16GiB
+VM_DISK=80GiB
+HOST_DNS=10.0.0.1
+```
+
+`INSTANCE` must be `incus.instance` of pumi's configuration, and `IMAGE` should be its `runner.image`. To rebuild once by
+hand: `sudo systemctl start pumi-vm-rebuild.service` (it returns when done; `journalctl -u pumi-vm-rebuild` shows how it
+went). `systemctl list-timers pumi-vm-rebuild.timer` shows the next run.
+
 ## Deleting a scale set
 
 pumi does not delete scale sets when it stops (jobs that come during a restart wait for it), so a target removed from the
