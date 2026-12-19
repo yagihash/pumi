@@ -287,6 +287,41 @@ sudo incus exec pumi-runner -- journalctl --disk-usage
 
 The VM's clock is in UTC: give `--since` and `--until` in UTC, and read the times shown as UTC.
 
+## AppArmor profile of the runners
+
+`provision.sh` loads an AppArmor profile, `pumi-runner` (`/etc/apparmor.d/pumi-runner` in the VM), and makes it podman's
+default (`apparmor_profile` in `/etc/containers/containers.conf.d/50-pumi.conf`). It is podman's default profile
+(`containers-default-0.66.0` of containers/common v0.66.0) with rules added that allow signals and ptrace between
+stacked labels; nothing else is looser.
+
+Why: on Ubuntu 26.04 (kernel 7.0, AppArmor 5) the label of a process in a container is stacked with crun's profile, for
+example `containers-default-0.66.0//&crun`. The default profile allows signals only with a peer of its own plain name, so
+every signal inside the container is denied (`kill: Permission denied`), even one to the process itself. The .NET runner
+then crashes now and then: the GC fails to stop its threads and calls `abort()`, and the SIGABRT of `abort()` is denied
+too. `kill` and `timeout` in jobs, and the runner cancelling a job's processes, are denied the same way.
+
+A stacked label lists its profiles in the order of their names: `containers-default-…` comes before `crun`, but
+`pumi-runner` comes after it, so a runner (started with `--init`) runs as `crun//&pumi-runner`. That is why the profile
+allows `peer=*//&pumi-runner` as well as `peer=pumi-runner//&*`.
+
+`provision.sh` checks this at its end: the profile is loaded, and a container started as pumi starts runners can signal
+a child and itself. It fails otherwise. To check by hand in the VM (`<image>` is `runner.image`):
+
+```sh
+sudo incus exec pumi-runner -- grep pumi-runner /sys/kernel/security/apparmor/profiles
+sudo incus exec pumi-runner -- podman run --rm --init --pull=never --userns=auto --cap-drop=all \
+  --security-opt=no-new-privileges --user runner <image> \
+  bash -c 'cat /proc/self/attr/current; echo; sleep 30 & kill -TERM $!; echo "kill child rc=$?"; trap "echo got USR1" USR1; kill -USR1 $$; echo "kill self rc=$?"'
+```
+
+It should print `crun//&pumi-runner (enforce)`, `kill child rc=0`, `got USR1` and `kill self rc=0`.
+
+When could it go: containers/container-libs fixed the default profile (PR 919, `peer=<name>//&*`). Once a podman with
+that fix reaches Ubuntu, the default profile may do: its name sorts before `crun`, so its stacked label should be
+`<name>//&crun`, which that rule matches. But the same rule alone did not match `crun//&pumi-runner`, and the order of
+the names decides it, so before removing `pumi-runner` from `provision.sh`, check the default profile on a VM with that
+podman: run the commands above with `--security-opt apparmor=<the default profile>`, and see that no signal is denied.
+
 ## Switching the runner image
 
 `ghcr.io/yagihash/pumi-runner` is the official runner image with basic commands added (see the
@@ -368,6 +403,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
 | A runner's own log | `sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name>` (kept 7 days; see [Runner logs in the VM](#runner-logs-in-the-vm)) |
 | Is the VM up? | `sudo incus list pumi-runner` |
+| The containers' AppArmor profile | `sudo incus exec pumi-runner -- grep pumi-runner /sys/kernel/security/apparmor/profiles` (see [AppArmor profile of the runners](#apparmor-profile-of-the-runners)) |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
 | The runner image in use | `sudo incus exec pumi-runner -- podman images` and `runner.image` of the configuration |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
