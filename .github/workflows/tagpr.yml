@@ -1,0 +1,56 @@
+name: tagpr
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tagpr
+  cancel-in-progress: false
+
+jobs:
+  # リリース PR を作る・更新する。マージされたら、タグと GitHub Release を作る。
+  # CHANGELOG.md は、tagpr がリリース PR の中で更新する（.tagpr の changelog = true）。
+  #
+  # トークンは、このワークフローの GITHUB_TOKEN を使う。
+  #   - リポジトリの設定 "Allow GitHub Actions to create and approve pull requests" が必要（actions.can_approve_pull_requests: true）。
+  #   - GITHUB_TOKEN で作った・更新した PR の CI は、承認待ちで止まる（書き込みの権限を持つ人が "Approve workflows to run" を押すと実行される）。
+  #     ci-ok は必須のチェックなので、リリースするときに承認して、成功してからマージする。
+  #   - tag を App だけに限る ruleset（Restrict release tag）と、tagpr-* ブランチを App だけに限る ruleset（tagpr branch）は、
+  #     GITHUB_TOKEN では tag もブランチも作れなくなるので、置かない。必要なら、ghmint のトークンに切り替えてから足す。
+  tagpr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # リリース PR のブランチ、タグ、GitHub Release
+      pull-requests: write # リリース PR の作成と更新、ラベル、レビューのリクエスト
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: tagpr
+        uses: Songmu/tagpr@047aec4b6c0ce166f52958b5a97f5a3d927fd65b # v1.22.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # After tagpr creates or updates the release pull request, request a review from yagihash.
+      #   - If the review is already requested (yagihash is in requested_reviewers), do nothing.
+      #   - If the review is done (no longer pending), request it again.
+      - name: Request review from yagihash
+        if: steps.tagpr.outputs.pull_request != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_JSON: ${{ steps.tagpr.outputs.pull_request }}
+        run: |
+          number=$(jq -r '.number // empty' <<< "$PR_JSON")
+          [ -n "$number" ] || exit 0
+          if gh api "repos/${GH_REPO}/pulls/${number}/requested_reviewers" --jq '.users[].login' | grep -qx 'yagihash'; then
+            echo "Review is already requested from yagihash on #${number}"
+            exit 0
+          fi
+          gh api -X POST "repos/${GH_REPO}/pulls/${number}/requested_reviewers" -f 'reviewers[]=yagihash'
