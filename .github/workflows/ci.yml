@@ -36,7 +36,6 @@ jobs:
         with:
           token: ${{ github.token }}
           filters: |
-            # The Go code and what builds it: the job go (vet, tests) and the job release-build (the release archives, as a check).
             code:
               - '**/*.go'
               - 'go.mod'
@@ -46,7 +45,6 @@ jobs:
               - 'LICENSE'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
-            # ghalint / arbitre の検査対象（と、その設定）だけを見る。.github/ 配下でも CODEOWNERS や release.yml などでは走らせない。
             workflows:
               - '.github/workflows/**'
               - '**/action.yml'
@@ -61,7 +59,6 @@ jobs:
               - '.github/ghalint.yaml'
               - '.github/ghalint.yml'
 
-  # gofmt, go vet and the tests (with the race detector).
   go:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -90,8 +87,6 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
-  # The release archives of the head of the pull request, built the same way as for a release (release.yml), as a check:
-  # a dependency whose license is not allowed, or a build that fails, shows here and not at the release.
   release-build:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -127,8 +122,6 @@ jobs:
 
       - uses: yagihash/actions/check-actions-security@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
 
-  # The one check that a ruleset requires. Every job above is in `needs`: it fails when one of them failed or was cancelled, and passes
-  # when they passed or were skipped (no workflow changed). A job added above has to be added here.
   ci-ok:
     if: always()
     needs: [changes, go, release-build, check-actions-security]

@@ -51,7 +51,16 @@ jobs:
 
 ## Setup
 
-1. The Runner VM: see the head of [`deploy/vm/provision.sh`](deploy/vm/provision.sh).
+1. The Runner VM, prepared with [`deploy/vm/provision.sh`](deploy/vm/provision.sh) (it can be run again):
+   ```
+   sudo incus init images:ubuntu/26.04/cloud pumi-runner --vm -c limits.cpu=4 -c limits.memory=10GiB \
+     -c security.secureboot=true -c boot.autostart=true -d root,size=40GiB
+   sudo incus start pumi-runner
+   sudo incus exec pumi-runner -- cloud-init status --wait
+   sudo incus exec pumi-runner -- sh < deploy/vm/provision.sh
+   ```
+   Containers may reach DNS only at the VM's default gateway (incusbr0). To use another address, pass
+   `--env HOST_DNS=<address>` to `incus exec`.
 2. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`
 3. The App key, sealed with the TPM2, then delete the PEM:
    `systemd-creds encrypt --with-key=tpm2 --name=github-app-key key.pem /etc/credstore.encrypted/pumi-github-app-key`

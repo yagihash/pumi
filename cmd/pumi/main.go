@@ -1,5 +1,3 @@
-// Command pumi runs ephemeral GitHub Actions runners: runner scale sets of GitHub, whose runners are podman containers in
-// an Incus VM, one container per job.
 package main
 
 import (
@@ -16,7 +14,6 @@ import (
 	"github.com/yagihash/pumi/internal/pool"
 )
 
-// Set at build time with -ldflags "-X main.version=... -X main.commit=...".
 var (
 	version = "dev"
 	commit  = ""

@@ -1,5 +1,3 @@
-// Package pool runs the runner scale sets: one listener per target, runner containers started on demand (and a few waiting,
-// min_idle), each used for one job and then removed, under one cap for all targets.
 package pool
 
 import (
@@ -20,32 +18,26 @@ import (
 	"github.com/yagihash/pumi/internal/state"
 )
 
-// RegistrationClient is the part of *scaleset.Client that the scaler uses.
 type RegistrationClient interface {
 	GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, scaleSetID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
 	RemoveRunner(ctx context.Context, runnerID int64) error
 }
 
-// JobAcquirer is the part of the message session that acquires jobs.
 type JobAcquirer interface {
 	AcquireJobs(ctx context.Context, requestIDs []int64) ([]int64, error)
 }
 
-// Runtime is where the runner containers run.
 type Runtime interface {
 	Start(ctx context.Context, s podman.Spec) error
 	Remove(ctx context.Context, names ...string) error
 	List(ctx context.Context, scaleSet string) ([]string, error)
 }
 
-// Store records the runners, for the cleanup after a crash.
 type Store interface {
 	Put(r state.Runner) error
 	Delete(name string) error
 }
 
-// vanishGrace is how long a runner may be missing from the VM's container list before it is taken as gone. A container is
-// listed as soon as `podman run` returns, so this only covers a list taken while the runner was being started.
 const vanishGrace = 90 * time.Second
 
 type runnerInfo struct {
@@ -54,7 +46,6 @@ type runnerInfo struct {
 	started time.Time
 }
 
-// Scaler keeps the runners of one target. It implements listener.Scaler.
 type Scaler struct {
 	target     config.Target
 	runner     config.Runner
@@ -74,7 +65,6 @@ type Scaler struct {
 
 var _ listener.Scaler = (*Scaler)(nil)
 
-// NewScaler returns the scaler of target, whose scale set is scaleSetID.
 func NewScaler(target config.Target, runner config.Runner, scaleSetID int, client RegistrationClient, rt Runtime, store Store, capacity *Capacity, log *slog.Logger) *Scaler {
 	return &Scaler{
 		target: target, runner: runner, scaleSetID: scaleSetID,
@@ -84,29 +74,22 @@ func NewScaler(target config.Target, runner config.Runner, scaleSetID int, clien
 	}
 }
 
-// SetAcquirer sets the message session to acquire jobs with. A new session is made when the listener restarts.
 func (s *Scaler) SetAcquirer(a JobAcquirer) {
 	s.mu.Lock()
 	s.acquirer = a
 	s.mu.Unlock()
 }
 
-// cleanupTimeout bounds the removal of a runner outside of Shutdown. The removal must not stop when the caller's context
-// is cancelled (a listener that restarts), or the runner would be left behind; but it must not hang either.
 const cleanupTimeout = time.Minute
 
 func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
 
-// Scale handles one message of the scale set. An error makes the listener stop (and the caller restart it), and the
-// message is delivered again; so only a failure that a retry can fix is returned. Starting runners is not: a runner that
-// could not start is retried by Reconcile.
 func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
 	if msg == nil {
 		return nil
 	}
-	// Acquire first, so that the jobs are ours as early as possible. Acquiring a job again (a message delivered again) is a no-op.
 	if len(msg.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(msg.JobAvailableMessages))
 		for _, j := range msg.JobAvailableMessages {
@@ -134,8 +117,6 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		cctx, cancel := cleanupContext(ctx)
 		for _, j := range msg.JobCompletedMessages {
 			s.log.Info("job completed", "runner", j.RunnerName, "result", j.Result, "job", j.JobDisplayName, "run_id", j.WorkflowRunID)
-			// The ephemeral runner removes its own registration when its job ends, but the message can come before it
-			// has, and the container is killed here: remove the registration too (one that is gone already is fine).
 			s.retireLocked(cctx, j.RunnerName, true)
 		}
 		cancel()
@@ -149,13 +130,10 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 	return nil
 }
 
-// desiredLocked is how many runners the target wants now: the jobs assigned to it, plus the idle ones, up to its cap.
 func (s *Scaler) desiredLocked() int {
 	return min(s.target.MaxRunners, s.target.MinIdle+s.assigned)
 }
 
-// ensure brings the runners to what the target wants: it retires idle runners over that, and starts runners up to it, or
-// until the shared cap is reached.
 func (s *Scaler) ensure(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,7 +147,6 @@ func (s *Scaler) ensure(ctx context.Context) {
 			return
 		}
 		if err := s.startLocked(ctx); err != nil {
-			// Not Release: that would wake the other targets, and a failure that hits them too would loop between them.
 			s.capacity.Abandon()
 			s.log.Error("start runner", "error", err)
 			return
@@ -177,9 +154,6 @@ func (s *Scaler) ensure(ctx context.Context) {
 	}
 }
 
-// shrinkLocked retires idle runners while the target has more than it wants (jobs were cancelled before a runner took
-// them), so that their slots of the shared cap go to other targets. The registration is removed first: GitHub refuses
-// that for a runner that was just given a job, and such a runner is kept, as busy.
 func (s *Scaler) shrinkLocked(ctx context.Context) {
 	extra := len(s.runners) - s.desiredLocked()
 	if extra <= 0 {
@@ -214,7 +188,7 @@ func (s *Scaler) shrinkLocked(ctx context.Context) {
 
 func randomSuffix() string {
 	b := make([]byte, 4)
-	_, _ = rand.Read(b) // crypto/rand.Read never fails (Go 1.24+)
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
@@ -228,7 +202,6 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 	if jit.Runner != nil {
 		id = jit.Runner.ID
 	}
-	// Record first: if pumi dies between here and the end, the next start removes what is left.
 	if err := s.store.Put(state.Runner{Name: name, Repository: s.target.Repository, ScaleSet: s.target.ScaleSet, RunnerID: id}); err != nil {
 		cctx, cancel := cleanupContext(ctx)
 		defer cancel()
@@ -243,7 +216,6 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 	if err := s.rt.Start(ctx, spec); err != nil {
 		cctx, cancel := cleanupContext(ctx)
 		defer cancel()
-		// `podman run` may have created the container before failing.
 		if rerr := s.rt.Remove(cctx, name); rerr != nil {
 			s.log.Warn("remove container after a failed start", "runner", name, "error", rerr)
 		}
@@ -263,8 +235,6 @@ func registrationGone(err error) bool {
 	return errors.Is(err, scaleset.NotFoundError) || errors.Is(err, scaleset.RunnerNotFoundError)
 }
 
-// removeRegistration removes the registration of the runner, and reports whether it is gone (or there was none). When it
-// is not, the runner's record must be kept, so that the sweep at the next start tries again.
 func (s *Scaler) removeRegistration(ctx context.Context, name string, id int) bool {
 	if id == 0 {
 		return true
@@ -277,9 +247,6 @@ func (s *Scaler) removeRegistration(ctx context.Context, name string, id int) bo
 	return true
 }
 
-// retireLocked stops tracking the runner name and removes its container (and its registration when removeReg). A runner
-// that is not tracked is left alone: the message was delivered again, or the runner is not ours. ctx bounds the removal;
-// the caller makes it outlive its own cancellation (cleanupContext) where that is needed.
 func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) {
 	r, ok := s.runners[name]
 	if !ok {
@@ -298,10 +265,6 @@ func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) 
 	s.log.Info("runner removed", "runner", name, "busy", r.busy, "runners", len(s.runners), "shared_used", s.capacity.Used())
 }
 
-// Reconcile compares the runners with the containers in the VM: a runner whose container is gone (it exited without a
-// job-completed message, or crashed) is forgotten and its registration removed; a container that is not tracked is removed.
-// Then it brings the runners to what the target wants, which also retries runners that failed to start and takes slots
-// that other targets freed.
 func (s *Scaler) Reconcile(ctx context.Context) {
 	names, err := s.rt.List(ctx, s.target.ScaleSet)
 	if err != nil {
@@ -338,10 +301,6 @@ func (s *Scaler) Reconcile(ctx context.Context) {
 	s.ensure(ctx)
 }
 
-// Shutdown removes every runner of the target: containers and registrations. Jobs that are running are cut off. It stops
-// at ctx's deadline: what is left then (records kept) is removed by the sweep at the next start. The containers are
-// removed in one `podman rm`, which stops them in parallel, and the registrations in parallel too, so that the time does
-// not grow with the number of runners.
 func (s *Scaler) Shutdown(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -377,7 +336,6 @@ func (s *Scaler) Shutdown(ctx context.Context) {
 	s.log.Info("runners removed", "removed", len(names)-left, "left_for_next_start", left)
 }
 
-// Counts returns the idle and busy runners.
 func (s *Scaler) Counts() (idle, busy int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

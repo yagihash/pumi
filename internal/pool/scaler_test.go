@@ -189,7 +189,6 @@ func TestSharedCapAndJobLifecycle(t *testing.T) {
 	if len(cA.removed) != 1 {
 		t.Fatalf("the registration of the completed job's runner was not removed: %v", cA.removed)
 	}
-	// The freed slot goes to b at its next reconcile.
 	b.Reconcile(ctx)
 	if idle, _ := b.Counts(); idle != 1 {
 		t.Fatalf("b has %d runners, want 1 after a slot was freed", idle)
@@ -226,7 +225,6 @@ func TestFailedStartReleasesSlotAndCleansUp(t *testing.T) {
 	if capacity.Used() != 0 || len(st.recs) != 0 || len(c.removed) != 1 {
 		t.Fatalf("used=%d records=%d removed=%v", capacity.Used(), len(st.recs), c.removed)
 	}
-	// A failed start must not wake the other targets: their failures would wake this one again, without end.
 	select {
 	case <-changed:
 		t.Fatal("a failed start signalled Changed")
@@ -252,11 +250,10 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	for n := range rt.containers {
 		name = n
 	}
-	// The container disappears (the runner crashed), and a stray container of the scale set shows up.
 	delete(rt.containers, name)
 	rt.containers["pumi-a-stray"] = true
 
-	s.Reconcile(ctx) // within the grace period: kept
+	s.Reconcile(ctx)
 	if _, ok := st.recs[name]; !ok {
 		t.Fatal("forgotten within the grace period")
 	}
@@ -332,7 +329,6 @@ func TestScaleDownRetiresIdleRunners(t *testing.T) {
 	if err := s.Scale(ctx, started); err != nil {
 		t.Fatal(err)
 	}
-	// Two of the jobs are cancelled before a runner takes them.
 	changed := capacity.Changed()
 	if err := s.Scale(ctx, stats(1)); err != nil {
 		t.Fatal(err)

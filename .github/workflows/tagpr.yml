@@ -12,18 +12,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # リリース PR を作る・更新する。マージされたら、タグと GitHub Release を作る。
-  # CHANGELOG.md は、tagpr がリリース PR の中で更新する（.tagpr の changelog = true）。
-  #
-  # すべての実行で、GITHUB_TOKEN ではなく ghmint のトークン（.github/ghmint/tagpr.rego）を使う。
-  #   - GITHUB_TOKEN で作った・更新した PR は CI が動かないので、リリース PR が必須のチェックを通せない。
-  #   - v* の tag と tagpr-* ブランチは、ruleset（Restrict release tag / tagpr branch）で、ghmint の App だけが作れる。
   tagpr:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write # ghmint
+      id-token: write
 
     steps:
       - id: token
@@ -42,9 +36,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
 
-      # After tagpr creates or updates the release pull request, request a review from yagihash.
-      #   - If the review is already requested (yagihash is in requested_reviewers), do nothing.
-      #   - If the review is done (no longer pending), request it again.
       - name: Request review from yagihash
         if: steps.tagpr.outputs.pull_request != ''
         env:

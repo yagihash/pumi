@@ -1,22 +1,6 @@
 #!/bin/sh
-# Prepares the Runner VM for pumi. Runs inside the VM as root, and can be run again (it changes only what is not done yet).
-#
-#   sudo incus init images:ubuntu/26.04/cloud pumi-runner --vm -c limits.cpu=4 -c limits.memory=10GiB \
-#     -c security.secureboot=true -c boot.autostart=true -d root,size=40GiB
-#   sudo incus start pumi-runner
-#   sudo incus exec pumi-runner -- cloud-init status --wait
-#   sudo incus exec pumi-runner -- sh < deploy/vm/provision.sh
-#
-# What it sets up:
-#   - podman (crun, netavark), catatonit for --init, apparmor for the containers' profile, nftables
-#   - netavark's firewall driver fixed to nftables (iptables is not installed)
-#   - subordinate IDs for --userns=auto (a separate, unprivileged ID range per container)
-#   - a firewall of the VM's own (table inet pumi_vm): containers reach neither the VM itself nor any non-public address,
-#     except the DNS of incusbr0 (the VM's default gateway, found here; set HOST_DNS to give another). It is in addition to the host's firewall, which allows the VM out to public addresses only.
-#   - the runner image, pulled
 set -eu
 
-# incusbr0 gets a random 10.x.y.1/24 when Incus is set up, and its dnsmasq answers DNS on that address: the VM's gateway.
 HOST_DNS="${HOST_DNS:-$(ip -4 route show default | awk '{ print $3; exit }')}"
 case "$HOST_DNS" in
   *[!0-9.]* | '')
@@ -43,8 +27,6 @@ done
 
 cat > /etc/nftables.conf <<EOF
 #!/usr/sbin/nft -f
-# pumi-runner VM: keep job containers away from the VM itself and from non-public addresses.
-# Only this table is replaced; netavark's own table (inet netavark) is left alone.
 define HOST_DNS = ${HOST_DNS}
 define NON_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 }
 

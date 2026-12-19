@@ -1,6 +1,3 @@
-// Package state records the runners that pumi started, one file each, so that the ones left behind when pumi or the host
-// stopped without cleaning up can be removed at the next start: the container in the VM and the runner's registration on
-// GitHub (a JIT runner that never ran a job stays registered, offline, until it is removed).
 package state
 
 import (
@@ -14,7 +11,6 @@ import (
 	"strings"
 )
 
-// Runner is what is kept of one runner.
 type Runner struct {
 	Name       string `json:"name"`
 	Repository string `json:"repository"`
@@ -22,12 +18,10 @@ type Runner struct {
 	RunnerID   int    `json:"runner_id"`
 }
 
-// Store keeps the records under dir/runners.
 type Store struct{ dir string }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
-// Open creates dir/runners if needed.
 func Open(dir string) (*Store, error) {
 	d := filepath.Join(dir, "runners")
 	if err := os.MkdirAll(d, 0o700); err != nil {
@@ -43,7 +37,6 @@ func (s *Store) path(name string) (string, error) {
 	return filepath.Join(s.dir, name+".json"), nil
 }
 
-// Put records r, replacing a record of the same name.
 func (s *Store) Put(r Runner) error {
 	p, err := s.path(r.Name)
 	if err != nil {
@@ -72,7 +65,6 @@ func (s *Store) Put(r Runner) error {
 	return os.Rename(tmp.Name(), p)
 }
 
-// Delete removes the record of name. A record that is not there is not an error.
 func (s *Store) Delete(name string) error {
 	p, err := s.path(name)
 	if err != nil {
@@ -84,7 +76,6 @@ func (s *Store) Delete(name string) error {
 	return nil
 }
 
-// List returns every record. A file that cannot be read or decoded is reported in the error and skipped.
 func (s *Store) List() ([]Runner, error) {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {

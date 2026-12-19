@@ -1,26 +1,5 @@
 name: release
 
-# Puts the binaries on the Release of a tag and publishes it.
-#
-# tagpr (tagpr.yml) makes the tag and the GitHub Release as a draft (.tagpr: release = draft) when the release pull request is
-# merged. The tag must be pushed by the App of the ghmint token, not by GITHUB_TOKEN: a push by GITHUB_TOKEN starts no workflow.
-#
-# Immutable releases: once published, no asset can be added or replaced. So every asset goes onto the draft first, and the
-# Release is published once at the end. If a job fails, the Release stays a draft: fix it and use "Re-run failed jobs".
-# A run after the Release was published (only the check of the release attestation failed) builds and attests nothing:
-# published assets cannot change, and a new build would only be a different file. It runs the check again.
-#
-# Two things can be verified:
-#   - build provenance (actions/attest): this workflow of this repository built it from this tag
-#       gh attestation verify pumi_X.Y.Z_linux_amd64.tar.gz --repo yagihash/pumi --signer-workflow yagihash/pumi/.github/workflows/release.yml
-#   - release attestation (made by immutable releases at publishing): the file is the asset of that tag's Release
-#       gh release verify-asset vX.Y.Z pumi_X.Y.Z_linux_amd64.tar.gz --repo yagihash/pumi
-#
-# Three jobs, so that each permission is where it is needed only:
-#   - release-build: runs the build (go install and scripts/build-release-archives.sh, code from outside). contents: read only.
-#   - release-attest: signs and stores the build provenance (id-token, attestations). Runs no code from outside.
-#   - release-binaries: uploads to the draft and publishes it (contents: write), and checks the release attestation.
-
 on:
   push:
     tags: ["v*"]
@@ -63,8 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      id-token: write # build provenance (Sigstore)
-      attestations: write # store the build provenance
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -82,9 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write # upload to the draft Release and publish it
+      contents: write
     steps:
-      # tagpr pushes the tag first and makes the draft Release right after; this run may start in between.
       - id: state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -106,7 +84,6 @@ jobs:
         with:
           name: release-dist
           path: dist
-      # --clobber is for a run again after a failure while the Release was still a draft.
       - name: Upload to the draft and publish
         if: steps.state.outputs.draft == 'true'
         env:
@@ -117,8 +94,6 @@ jobs:
           set -euo pipefail
           gh release upload "$TAG" dist/*.tar.gz dist/*_checksums.txt --clobber
           gh release edit "$TAG" --draft=false
-      # The release attestation is made at publishing and may not be visible at once: check a few times.
-      # Also check that the assets are all there (2 archives and the checksums), for a run on a published Release.
       - name: Verify the release attestation
         env:
           GH_TOKEN: ${{ github.token }}

@@ -20,7 +20,6 @@ import (
 )
 
 const (
-	// The runner group of a repository-level scale set: repositories have only the default group, whose ID is 1.
 	defaultRunnerGroupID = 1
 
 	reconcileInterval = 20 * time.Second
@@ -29,7 +28,6 @@ const (
 	maxBackoff        = 5 * time.Minute
 )
 
-// Manager runs every target of the configuration.
 type Manager struct {
 	cfg     *config.Config
 	rt      *podman.Runtime
@@ -40,7 +38,6 @@ type Manager struct {
 	commit  string
 }
 
-// NewManager returns a Manager for cfg.
 func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*Manager, error) {
 	store, err := state.Open(cfg.StateDir)
 	if err != nil {
@@ -65,7 +62,6 @@ type targetRun struct {
 	log      *slog.Logger
 }
 
-// Run starts every target and blocks until ctx is cancelled; then it removes every runner it started.
 func (m *Manager) Run(ctx context.Context) error {
 	key, err := m.cfg.PrivateKey()
 	if err != nil {
@@ -146,8 +142,6 @@ func labelNames(ls []scaleset.Label) []string {
 	return out
 }
 
-// ensureScaleSet finds the scale set of t by name, creating it if there is none, and brings its labels and settings to
-// what the configuration says. It is not deleted when pumi stops: jobs queued while pumi restarts keep waiting for it.
 func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*scaleset.RunnerScaleSet, error) {
 	labels := []scaleset.Label{{Name: t.ScaleSet}}
 	for _, l := range t.Labels {
@@ -159,7 +153,6 @@ func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*
 		Name:          t.ScaleSet,
 		RunnerGroupID: defaultRunnerGroupID,
 		Labels:        labels,
-		// The image decides the runner's version (it is pulled again every image_refresh_hours).
 		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
 	}
 	ss, err := c.GetRunnerScaleSet(ctx, defaultRunnerGroupID, t.ScaleSet)
@@ -180,9 +173,6 @@ func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*
 	return ss, nil
 }
 
-// sweep removes what an earlier run left behind: every container that pumi started (after a crash, or a restart of pumi
-// while the VM kept running) and the registrations of the runners it recorded. A job that such a runner was running is cut
-// off; it fails on GitHub and can be run again.
 func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client) {
 	names, err := m.rt.RemoveAll(ctx)
 	if err != nil {
@@ -199,7 +189,6 @@ func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client
 		if c != nil && r.RunnerID != 0 {
 			err := c.RemoveRunner(ctx, int64(r.RunnerID))
 			if err != nil && !errors.Is(err, scaleset.NotFoundError) && !errors.Is(err, scaleset.RunnerNotFoundError) {
-				// Keep the record: the next start tries again.
 				m.log.Warn("sweep: remove registration", "runner", r.Name, "runner_id", r.RunnerID, "error", err)
 				continue
 			}
@@ -213,7 +202,6 @@ func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client
 	}
 }
 
-// listen runs the listener of one target, and starts it again (with a new message session) when it fails.
 func (m *Manager) listen(ctx context.Context, r *targetRun) {
 	owner, err := os.Hostname()
 	if err != nil || owner == "" {
@@ -267,7 +255,6 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 	return err
 }
 
-// reconcileLoop runs Reconcile every reconcileInterval, and as soon as another target frees a slot of the shared cap.
 func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 	t := time.NewTicker(reconcileInterval)
 	defer t.Stop()
@@ -283,7 +270,6 @@ func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 	}
 }
 
-// refreshImage pulls the runner image again every image_refresh_hours. Runners started after that use the new image.
 func (m *Manager) refreshImage(ctx context.Context) {
 	if m.cfg.Runner.ImageRefreshHours == 0 {
 		return

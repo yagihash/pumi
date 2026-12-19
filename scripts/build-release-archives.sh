@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Builds the release archives into dist/ (used by release.yml for a tag, and by ci.yml's release-build on pull requests as a check).
-#
-# Usage: scripts/build-release-archives.sh <version without v, e.g. 1.2.3> [<commit>]
-#
-# Targets: linux/amd64 (tuna) and linux/arm64. No cgo: static binaries, cross-built from one machine.
-# Each archive holds pumi's LICENSE and the license texts of what is linked into the binary of that target
-# (MIT / BSD / Apache-2.0 ask for the license text with a binary distribution):
-#   - modules: files whose names start with LICENSE, LICENCE, COPYING, NOTICE or PATENTS
-#   - Go's standard library: $(go env GOROOT)/LICENSE and PATENTS
-# A module without a license file fails the build (rather than shipping without it).
 set -euo pipefail
 
 ver="${1:?usage: build-release-archives.sh <version without v> [<commit>]}"
@@ -27,8 +17,6 @@ fi
 rm -rf build dist
 mkdir -p dist
 
-# Stop the build when a dependency linked into the binary has a copyleft or unknown license (go-licenses' categories):
-#   restricted (GPL, LGPL, AGPL), reciprocal (MPL, EPL, CDDL), forbidden (no license, CC-BY-NC), unknown.
 # renovate: datasource=go depName=github.com/google/go-licenses/v2
 go_licenses_version=v2.0.1
 tools="$(mktemp -d)"
@@ -64,7 +52,6 @@ for target in linux/amd64 linux/arm64; do
         exit 1
       fi
     done
-  # Reproducible archive: fixed order, owner and modification time.
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -C build -cf - "${name}" | gzip -n > "dist/${name}.tar.gz"
 done
 
