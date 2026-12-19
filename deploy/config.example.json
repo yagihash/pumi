@@ -12,7 +12,8 @@
     "image_refresh_hours": 24,
     "memory": "2g",
     "cpus": "1",
-    "pids_limit": 4096
+    "pids_limit": 4096,
+    "exit_timeout_seconds": 60
   },
   "max_runners": 4,
   "targets": [

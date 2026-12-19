@@ -31,6 +31,8 @@ type JobAcquirer interface {
 type Runtime interface {
 	Start(ctx context.Context, s podman.Spec) error
 	Remove(ctx context.Context, names ...string) error
+	// Wait waits up to timeout for a container to exit, and reports whether it exited (or was gone) in time.
+	Wait(ctx context.Context, name string, timeout time.Duration) (bool, error)
 	List(ctx context.Context, target string) ([]string, error)
 }
 
@@ -39,7 +41,15 @@ type Store interface {
 	Delete(name string) error
 }
 
-const vanishGrace = 90 * time.Second
+const (
+	vanishGrace = 90 * time.Second
+
+	// waitSlack is how much longer than the exit timeout pumi lets a wait take before it gives up on it.
+	waitSlack = 30 * time.Second
+	// goneMemory is how long Reconcile takes a container of a runner just removed for one of its own: a list taken
+	// before the removal may still hold it.
+	goneMemory = 2 * time.Minute
+)
 
 type runnerInfo struct {
 	id      int
@@ -58,10 +68,27 @@ type Scaler struct {
 	log        *slog.Logger
 	now        func() time.Time
 
+	exitTimeout time.Duration
+	// waitRetry is how long pumi waits before it tries again a wait for a runner to exit that failed.
+	waitRetry time.Duration
+
+	// drainCtx ends the waits of exiting runners when the scaler shuts down.
+	drainCtx   context.Context
+	stopDrains context.CancelFunc
+	drains     sync.WaitGroup
+
 	mu       sync.Mutex
 	acquirer JobAcquirer
 	runners  map[string]*runnerInfo
 	assigned int
+	stopping bool
+	// shutdownCtx is the context of Shutdown, once it began.
+	shutdownCtx context.Context
+	// exiting holds the runners whose job completed while pumi waits for them to exit. They keep their slot of the
+	// shared cap, but no longer count as runners of the target.
+	exiting map[string]*runnerInfo
+	// gone holds when each runner was removed lately, for goneMemory.
+	gone map[string]time.Time
 
 	// The shared cap, since the last TakeStats: how many times it made the
 	// target wait for a slot, and for how long in all. A wait starts when the
@@ -75,11 +102,21 @@ type Scaler struct {
 var _ listener.Scaler = (*Scaler)(nil)
 
 func NewScaler(target config.Target, runner config.Runner, scaleSetID int, client RegistrationClient, rt Runtime, store Store, capacity *Capacity, log *slog.Logger) *Scaler {
+	exitTimeout := time.Duration(runner.ExitTimeoutSeconds) * time.Second
+	if exitTimeout <= 0 {
+		exitTimeout = config.DefaultExitTimeoutSeconds * time.Second
+	}
+	drainCtx, stopDrains := context.WithCancel(context.Background())
 	return &Scaler{
 		target: target, runner: runner, scaleSetID: scaleSetID,
 		client: client, rt: rt, store: store, capacity: capacity, log: log,
-		now:     time.Now,
+		now:         time.Now,
+		exitTimeout: exitTimeout,
+		waitRetry:   5 * time.Second,
+		drainCtx:    drainCtx, stopDrains: stopDrains,
 		runners: map[string]*runnerInfo{},
+		exiting: map[string]*runnerInfo{},
+		gone:    map[string]time.Time{},
 	}
 }
 
@@ -122,13 +159,9 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		}
 		s.log.Info("job started", "runner", j.RunnerName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
 	}
-	if len(msg.JobCompletedMessages) > 0 {
-		cctx, cancel := cleanupContext(ctx)
-		for _, j := range msg.JobCompletedMessages {
-			s.log.Info("job completed", "runner", j.RunnerName, "result", j.Result, "job", j.JobDisplayName, "run_id", j.WorkflowRunID)
-			s.retireLocked(cctx, j.RunnerName, true)
-		}
-		cancel()
+	for _, j := range msg.JobCompletedMessages {
+		s.log.Info("job completed", "runner", j.RunnerName, "result", j.Result, "job", j.JobDisplayName, "run_id", j.WorkflowRunID)
+		s.drainLocked(ctx, j.RunnerName)
 	}
 	if msg.Statistics != nil {
 		s.assigned = msg.Statistics.TotalAssignedJobs
@@ -275,6 +308,102 @@ func (s *Scaler) removeRegistration(ctx context.Context, name string, id int) bo
 	return true
 }
 
+// drainLocked lets the runner of a completed job exit by itself (it uploads the rest of the job's logs) and removes it
+// afterwards, without making Scale wait for it. Until then, the runner keeps its slot of the shared cap.
+func (s *Scaler) drainLocked(ctx context.Context, name string) {
+	r, ok := s.runners[name]
+	if !ok {
+		return
+	}
+	if s.stopping {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		s.retireLocked(cctx, name, true)
+		return
+	}
+	delete(s.runners, name)
+	s.exiting[name] = r
+	begin := s.now()
+	s.drains.Go(func() { s.drain(name, r, begin) })
+}
+
+func (s *Scaler) drain(name string, r *runnerInfo, begin time.Time) {
+	how := s.waitExit(name)
+	s.mu.Lock()
+	ctx := s.shutdownCtx
+	s.mu.Unlock()
+	var cctx context.Context
+	var cancel context.CancelFunc
+	if ctx != nil {
+		// pumi is stopping: the removal shares the time Shutdown has.
+		cctx, cancel = context.WithCancel(ctx)
+	} else {
+		cctx, cancel = cleanupContext(s.drainCtx)
+	}
+	defer cancel()
+	removed := true
+	if err := s.rt.Remove(cctx, name); err != nil {
+		removed = false
+		s.log.Warn("remove container", "runner", name, "error", err)
+	}
+	if s.removeRegistration(cctx, name, r.id) {
+		if err := s.store.Delete(name); err != nil {
+			s.log.Warn("delete runner record", "runner", name, "error", err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.exiting, name)
+	now := s.now()
+	if removed {
+		s.gone[name] = now
+	}
+	s.capacity.Release()
+	s.log.Info("runner removed", "runner", name, "busy", r.busy, "exit", how, "retire_ms", now.Sub(begin).Milliseconds(),
+		"runners", len(s.runners), "shared_used", s.capacity.Used())
+}
+
+// waitExit waits up to exitTimeout for the runner name to exit, and tells how the wait ended: "exited", "forced" (it
+// did not exit in time, or pumi could not tell) or "stopped" (pumi is stopping). A wait that fails is tried again until
+// the time is up, so that a short failure of incus does not cut off the runner.
+func (s *Scaler) waitExit(name string) string {
+	deadline := time.Now().Add(s.exitTimeout)
+	var lastErr error
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		wctx, cancel := context.WithTimeout(s.drainCtx, left+waitSlack)
+		exited, err := s.rt.Wait(wctx, name, left)
+		cancel()
+		switch {
+		case s.drainCtx.Err() != nil:
+			return "stopped"
+		case err == nil && exited:
+			return "exited"
+		case err == nil:
+			s.log.Warn("runner did not exit in time; removing it by force", "runner", name, "exit_timeout_s", int(s.exitTimeout/time.Second))
+			return "forced"
+		default:
+			lastErr = err
+			s.log.Debug("wait for the runner to exit; trying again", "runner", name, "error", err)
+		}
+		if left = min(s.waitRetry, time.Until(deadline)); left <= 0 {
+			break
+		}
+		t := time.NewTimer(left)
+		select {
+		case <-s.drainCtx.Done():
+			t.Stop()
+			return "stopped"
+		case <-t.C:
+		}
+	}
+	s.log.Warn("cannot wait for the runner to exit; removing it by force", "runner", name, "error", lastErr)
+	return "forced"
+}
+
 func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) {
 	r, ok := s.runners[name]
 	if !ok {
@@ -284,6 +413,8 @@ func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) 
 	s.capacity.Release()
 	if err := s.rt.Remove(ctx, name); err != nil {
 		s.log.Warn("remove container", "runner", name, "error", err)
+	} else {
+		s.gone[name] = s.now()
 	}
 	if !removeReg || s.removeRegistration(ctx, name, r.id) {
 		if err := s.store.Delete(name); err != nil {
@@ -311,9 +442,14 @@ func (s *Scaler) Reconcile(ctx context.Context) {
 				s.retireLocked(cctx, name, true)
 			}
 		}
+		for name, at := range s.gone {
+			if now.Sub(at) > goneMemory {
+				delete(s.gone, name)
+			}
+		}
 		var stray []string
 		for _, n := range names {
-			if _, ok := s.runners[n]; !ok {
+			if !s.knowsLocked(n) {
 				stray = append(stray, n)
 			}
 		}
@@ -329,7 +465,28 @@ func (s *Scaler) Reconcile(ctx context.Context) {
 	s.ensure(ctx)
 }
 
+// knowsLocked reports whether name is a runner of the scaler, one that is exiting, or one removed lately.
+func (s *Scaler) knowsLocked(name string) bool {
+	if _, ok := s.runners[name]; ok {
+		return true
+	}
+	if _, ok := s.exiting[name]; ok {
+		return true
+	}
+	_, ok := s.gone[name]
+	return ok
+}
+
+// Shutdown removes the runners at once: it stops waiting for the exiting ones, and does not wait for the others.
 func (s *Scaler) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	s.stopping = true
+	s.shutdownCtx = ctx
+	s.mu.Unlock()
+	// The exiting runners are removed beside the others.
+	s.stopDrains()
+	defer s.drains.Wait()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.runners) == 0 {
@@ -371,7 +528,10 @@ func (s *Scaler) owns(r state.Runner) bool {
 func (s *Scaler) tracks(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.runners[name]
+	if _, ok := s.runners[name]; ok {
+		return true
+	}
+	_, ok := s.exiting[name]
 	return ok
 }
 
@@ -392,6 +552,9 @@ func (s *Scaler) Counts() (idle, busy int) {
 // shared cap did to it since the call before.
 type Stats struct {
 	Idle, Busy int
+	// Exiting is the number of runners whose job completed and that pumi waits for to exit. They hold slots of the
+	// shared cap.
+	Exiting int
 	// Assigned is TotalAssignedJobs of the last statistics GitHub sent.
 	Assigned int
 	// Want is the number of runners the target wants: MinIdle + Assigned,
@@ -418,6 +581,7 @@ func (s *Scaler) TakeStats() Stats {
 		OverTargetMax: max(0, s.target.MinIdle+s.assigned-s.target.MaxRunners),
 		CapDenied:     s.capDenied,
 		CapWait:       s.capWait,
+		Exiting:       len(s.exiting),
 	}
 	for _, r := range s.runners {
 		if r.busy {

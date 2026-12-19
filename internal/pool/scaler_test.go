@@ -51,8 +51,12 @@ type fakeRuntime struct {
 	targets     map[string]string
 	failStart   bool
 	failList    bool
+	failRemove  bool
 	removeCalls int
+	removed     []string
 	pulled      []string
+	// wait, if set, decides how a runner exits. By default, it exits at once.
+	wait func(ctx context.Context, name string) (bool, error)
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -74,10 +78,38 @@ func (f *fakeRuntime) Remove(_ context.Context, names ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removeCalls++
+	if f.failRemove {
+		return errors.New("boom")
+	}
 	for _, n := range names {
 		delete(f.containers, n)
 	}
+	f.removed = append(f.removed, names...)
 	return nil
+}
+
+func (f *fakeRuntime) Wait(ctx context.Context, name string, _ time.Duration) (bool, error) {
+	f.mu.Lock()
+	wait := f.wait
+	f.mu.Unlock()
+	if wait != nil {
+		return wait(ctx, name)
+	}
+	f.exit(name)
+	return true, nil
+}
+
+// exit makes the container name exit by itself (it was started with --rm).
+func (f *fakeRuntime) exit(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.containers, name)
+}
+
+func (f *fakeRuntime) has(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.containers[name]
 }
 
 func (f *fakeRuntime) List(_ context.Context, target string) ([]string, error) {
@@ -226,6 +258,7 @@ func TestSharedCapAndJobLifecycle(t *testing.T) {
 	if err := a.Scale(ctx, done); err != nil {
 		t.Fatal(err)
 	}
+	a.drains.Wait()
 	if rtA.containers[name] || stA.recs[name].Name != "" {
 		t.Fatal("the runner of the completed job was not removed")
 	}

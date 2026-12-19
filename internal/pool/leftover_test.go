@@ -31,6 +31,7 @@ func TestRetryRemovesRecordLeftAfterAFailedRemoval(t *testing.T) {
 	if err := s.Scale(ctx, done); err != nil {
 		t.Fatal(err)
 	}
+	s.drains.Wait()
 	if _, ok := st.recs[name]; !ok {
 		t.Fatal("the record went away though the registration was not removed")
 	}

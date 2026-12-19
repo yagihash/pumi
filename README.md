@@ -48,7 +48,7 @@ jobs:
 |---|---|
 | `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories. The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
 | `incus.instance` | The Runner VM. |
-| `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. |
+| `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
 | `auto_targets` | A target for every repository the App is installed on (see below): `enabled`, `scale_set` (default `pumi-small`), `labels`, `min_idle` (default 0), `max_runners`, `exclude` (owner/name), `refresh_minutes` (default 10). |
@@ -118,7 +118,12 @@ pumi logs JSON lines to the journal (`journalctl -u pumi -o cat`). These tell ho
 
 - `runner started`: `startup_ms` is the time to start a runner, from asking GitHub for its JIT config (`jit_ms`) to the end
   of `podman run` (`podman_run_ms`).
-- `stats`, every minute for each target: `idle` and `busy` runners, `assigned` (the jobs GitHub has assigned to the scale
+- `runner removed` after `job completed`: `retire_ms` is the time from the completed job to the removal of its runner, and
+  `exit` tells how it ended: `exited` (the runner exited by itself within `exit_timeout_seconds`), `forced` (it did not, and
+  pumi stopped the container; a WARN says so), or `stopped` (pumi was stopping). Until then the runner holds its slot of
+  the shared `max_runners`, but not of its target's `max_runners`: the next job of the target does not wait for it.
+- `stats`, every minute for each target: `idle` and `busy` runners, `exiting` (runners of completed jobs that pumi waits
+  for to exit), `assigned` (the jobs GitHub has assigned to the scale
   set), `want` (`min_idle` + `assigned`, within the target's `max_runners`), and `over_target_max` (what the target's
   `max_runners` cut off). `cap_denied` counts the times in that minute the shared `max_runners` made the target wait for a
   slot (about one for each runner that had to wait), and `cap_wait_ms` is how long in that minute it waited.
