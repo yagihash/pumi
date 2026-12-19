@@ -197,3 +197,19 @@ func (c *Config) PrivateKey() (string, error) {
 	}
 	return string(b), nil
 }
+
+// ValidRepository reports whether s is an owner/name a target may use.
+func ValidRepository(s string) bool { return repoRe.MatchString(s) }
+
+// ValidScaleSet reports whether s is a scale set name a target may use.
+func ValidScaleSet(s string) bool { return scaleSetRe.MatchString(s) }
+
+// HasTarget reports whether a target of c uses the scale set name of repository.
+func (c *Config) HasTarget(repository, scaleSet string) bool {
+	for _, t := range c.Targets {
+		if strings.EqualFold(t.Repository, repository) && t.ScaleSet == scaleSet {
+			return true
+		}
+	}
+	return false
+}
