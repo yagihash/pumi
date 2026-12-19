@@ -49,6 +49,12 @@ jobs:
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
 
+A target is the pair of `repository` and `scale_set`. Targets of different repositories may use the same `scale_set`, so
+workflows of several repositories can all say `runs-on: tuna-gate`; within one repository (compared without regard to case),
+each `scale_set` must be different. pumi tells targets apart by an ID, the first 8 hex digits of
+`sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `pumi-<scale_set>-<ID>-<random>`, and the
+containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repository`.
+
 ## Setup
 
 1. The Runner VM, prepared with [`deploy/vm/provision.sh`](deploy/vm/provision.sh) (it can be run again):
@@ -69,7 +75,8 @@ jobs:
 5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
-directory). A restart of pumi therefore cuts off the jobs that were running.
+directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
+again. A restart of pumi therefore cuts off the jobs that were running.
 
 ## Build
 

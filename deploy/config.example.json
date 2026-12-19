@@ -21,6 +21,12 @@
       "scale_set": "tuna-test",
       "min_idle": 0,
       "max_runners": 2
+    },
+    {
+      "repository": "yagihash/rivus-bench",
+      "scale_set": "tuna-test",
+      "min_idle": 0,
+      "max_runners": 1
     }
   ]
 }

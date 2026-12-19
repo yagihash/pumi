@@ -38,7 +38,8 @@ func TestParseErrors(t *testing.T) {
 		"credential path": strings.Replace(valid, `"github-app-key"`, `"../key"`, 1),
 		"min over max":    strings.Replace(valid, `"min_idle": 1, "max_runners": 2`, `"min_idle": 3, "max_runners": 2`, 1),
 		"bad repo":        strings.Replace(valid, `yagihash/rivus"`, `yagihash"`, 1),
-		"dup scale set":   strings.Replace(valid, `"tuna-rivus-bench"`, `"tuna-rivus"`, 1),
+		"dup target":      strings.Replace(valid, `"yagihash/rivus-bench", "scale_set": "tuna-rivus-bench"`, `"yagihash/rivus", "scale_set": "tuna-rivus"`, 1),
+		"dup target case": strings.Replace(valid, `"yagihash/rivus-bench", "scale_set": "tuna-rivus-bench"`, `"Yagihash/Rivus", "scale_set": "tuna-rivus"`, 1),
 		"bad scale set":   strings.Replace(valid, `"tuna-rivus"`, `"Tuna Rivus"`, 1),
 		"positional arg":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"extra_podman_args": ["sh"]}`, 1),
 		"trailing data":   valid + "{}",
@@ -48,6 +49,34 @@ func TestParseErrors(t *testing.T) {
 		if _, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: no error", name)
 		}
+	}
+}
+
+func TestSameScaleSetInOtherRepositories(t *testing.T) {
+	c, err := Parse([]byte(strings.Replace(valid, `"tuna-rivus-bench"`, `"tuna-rivus"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := c.Targets[0], c.Targets[1]
+	if a.ScaleSet != b.ScaleSet || a.ID() == b.ID() {
+		t.Fatalf("IDs %s and %s for scale sets %q and %q", a.ID(), b.ID(), a.ScaleSet, b.ScaleSet)
+	}
+}
+
+func TestTargetID(t *testing.T) {
+	a := Target{Repository: "yagihash/rivus", ScaleSet: "tuna-gate"}
+	b := Target{Repository: "YagiHash/Rivus", ScaleSet: "tuna-gate"}
+	if a.ID() != b.ID() {
+		t.Fatalf("the ID depends on the case of the repository: %s, %s", a.ID(), b.ID())
+	}
+	if got := a.ID(); len(got) != 8 || strings.Trim(got, "0123456789abcdef") != "" {
+		t.Fatalf("ID = %q, want 8 lower-case hex digits", got)
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	if _, err := Load("../../deploy/config.example.json"); err != nil {
+		t.Fatal(err)
 	}
 }
 

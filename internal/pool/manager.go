@@ -28,10 +28,21 @@ const (
 	maxBackoff        = 5 * time.Minute
 )
 
+type managerRuntime interface {
+	Runtime
+	RemoveAll(ctx context.Context) ([]string, error)
+	Pull(ctx context.Context, image string) error
+}
+
+type managerStore interface {
+	Store
+	List() ([]state.Runner, error)
+}
+
 type Manager struct {
 	cfg     *config.Config
-	rt      *podman.Runtime
-	store   *state.Store
+	rt      managerRuntime
+	store   managerStore
 	cap     *Capacity
 	log     *slog.Logger
 	version string
@@ -69,6 +80,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 
 	clients := map[string]*scaleset.Client{}
+	regs := map[string]RegistrationClient{}
 	for _, t := range m.cfg.Targets {
 		repo := strings.ToLower(t.Repository)
 		if _, ok := clients[repo]; ok {
@@ -87,6 +99,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			return fmt.Errorf("client for %s: %w", t.Repository, err)
 		}
 		clients[repo] = c
+		regs[repo] = c
 	}
 
 	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
@@ -94,7 +107,9 @@ func (m *Manager) Run(ctx context.Context) error {
 		return fmt.Errorf("pull runner image: %w", err)
 	}
 
-	m.sweep(ctx, clients)
+	if err := m.sweep(ctx, regs); err != nil {
+		return err
+	}
 
 	runs := make([]*targetRun, 0, len(m.cfg.Targets))
 	for _, t := range m.cfg.Targets {
@@ -173,11 +188,12 @@ func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*
 	return ss, nil
 }
 
-func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client) {
+func (m *Manager) sweep(ctx context.Context, clients map[string]RegistrationClient) error {
 	names, err := m.rt.RemoveAll(ctx)
 	if err != nil {
-		m.log.Warn("sweep: remove containers", "error", err)
-	} else if len(names) > 0 {
+		return fmt.Errorf("sweep: remove containers left behind: %w", err)
+	}
+	if len(names) > 0 {
 		m.log.Info("sweep: removed containers", "names", names)
 	}
 	recs, err := m.store.List()
@@ -200,6 +216,7 @@ func (m *Manager) sweep(ctx context.Context, clients map[string]*scaleset.Client
 		}
 		m.log.Info("sweep: removed runner left behind", "runner", r.Name, "runner_id", r.RunnerID)
 	}
+	return nil
 }
 
 func (m *Manager) listen(ctx context.Context, r *targetRun) {
