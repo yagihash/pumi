@@ -249,7 +249,7 @@ func randomSuffix() string {
 }
 
 func (s *Scaler) startLocked(ctx context.Context) error {
-	name := "pumi-" + s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
+	name := s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
 	begin := s.now()
 	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
 	if err != nil {
