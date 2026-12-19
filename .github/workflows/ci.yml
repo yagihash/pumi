@@ -20,6 +20,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      vm: ${{ steps.filter.outputs.vm }}
     steps:
       - uses: cicd-sensor/cicd-sensor-action@2bc31a18949a77cd5f5bd452f24f00fbb507cdf6 # v0.0.41
 
@@ -45,6 +46,9 @@ jobs:
               - 'LICENSE'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+            vm:
+              - 'deploy/vm/**'
+              - '.github/workflows/ci.yml'
             workflows:
               - '.github/workflows/**'
               - '**/action.yml'
@@ -117,6 +121,37 @@ jobs:
           persist-credentials: false
       - run: shellcheck deploy/vm/*.sh scripts/*.sh
 
+  # The Runner VM's firewall on a hosted runner: provision.sh as in the VM, then two containers probe each other.
+  vm-isolation:
+    needs: changes
+    if: needs.changes.outputs.vm == 'true'
+    # The Runner VM runs Ubuntu 26.04 too, so podman and netavark (with its nftables driver) match.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Docker on the hosted runner adds rules (a FORWARD policy of drop) and loads br_netfilter, which sends frames between
+      # ports of a bridge through the inet hooks. The Runner VM has neither.
+      - name: Make the firewall like the Runner VM's
+        run: |
+          sudo systemctl stop docker.socket docker.service
+          sudo nft flush ruleset
+          if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+            sudo sysctl -w net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0 net.bridge.bridge-nf-call-arptables=0
+          fi
+      - name: Provision as the Runner VM
+        run: sudo env IMAGE=docker.io/library/python:3.13-alpine sh deploy/vm/provision.sh
+      - name: Containers reach neither each other nor the VM, and reach DNS and the Internet
+        run: sudo sh deploy/vm/check-isolation.sh
+      - name: Without the bridge table, containers reach each other (the check above is not vacuous)
+        run: |
+          sudo nft destroy table bridge pumi_vm_bridge
+          sudo env EXPECT=open sh deploy/vm/check-isolation.sh
+
   check-actions-security:
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
@@ -137,7 +172,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, go, release-build, shellcheck, check-actions-security]
+    needs: [changes, go, release-build, shellcheck, vm-isolation, check-actions-security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -148,4 +183,5 @@ jobs:
           filter-job: changes
           filter-outputs: |
             code
+            vm
             workflows

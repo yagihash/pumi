@@ -24,7 +24,9 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
 - The containers live in a VM, not on the host. The host reaches the VM only through `incus exec` (vsock); the VM has no
   network path to the host other than DHCP and DNS on incusbr0.
 - Network: the host's firewall lets the VM out to public addresses only; the VM's own firewall (`deploy/vm/provision.sh`) keeps
-  containers away from the VM itself and from every non-public address.
+  containers away from the VM itself, from every non-public address, and from each other (a `bridge` table drops frames
+  between two ports of podman's bridge). [`deploy/vm/check-isolation.sh`](deploy/vm/check-isolation.sh) checks this in
+  the VM, and CI runs it on a hosted runner.
 - The GitHub App key is on the host only, sealed with the TPM2 (`systemd-creds`), and given to pumi alone by systemd.
 - pumi listens on nothing.
 
@@ -92,6 +94,7 @@ to more than `max_runners` (the shared cap still holds; some targets then get fe
    sudo incus exec pumi-runner -- cloud-init status --wait
    sudo incus exec pumi-runner -- sh < deploy/vm/provision.sh
    ```
+   `sudo incus exec pumi-runner -- sh < deploy/vm/check-isolation.sh` checks the containers' network afterwards.
    Containers may reach DNS only at the VM's default gateway (incusbr0). To use another address, pass
    `--env HOST_DNS=<address>` to `incus exec`.
 2. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`

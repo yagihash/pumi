@@ -49,6 +49,17 @@ table inet pumi_vm {
     iifname "podman*" meta nfproto ipv6 counter drop
   }
 }
+
+# Frames between two ports of one bridge never reach the inet forward hook (no br_netfilter), so containers on podman0
+# would reach each other. Drop every frame bridged from one port to another; frames to the bridge itself (the VM, and
+# through it DNS and the Internet) take the input path and are left to the table above.
+destroy table bridge pumi_vm_bridge
+table bridge pumi_vm_bridge {
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    meta ibrname "podman*" counter drop
+  }
+}
 EOF
 
 mkdir -p /etc/systemd/system/nftables.service.d
@@ -56,6 +67,7 @@ cat > /etc/systemd/system/nftables.service.d/override.conf <<'EOF'
 [Service]
 ExecStop=
 ExecStop=/usr/sbin/nft destroy table inet pumi_vm
+ExecStop=/usr/sbin/nft destroy table bridge pumi_vm_bridge
 EOF
 systemctl daemon-reload
 nft -c -f /etc/nftables.conf

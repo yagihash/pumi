@@ -63,6 +63,7 @@ wait_agent() {
 check() {
   incus exec "$1" -- podman info --format 'network={{.Host.NetworkBackend}} runtime={{.Host.OCIRuntime.Name}} seccomp={{.Host.Security.SECCOMPEnabled}} apparmor={{.Host.Security.AppArmorEnabled}}'
   incus exec "$1" -- nft list table inet pumi_vm >/dev/null
+  incus exec "$1" -- nft list table bridge pumi_vm_bridge >/dev/null
   incus exec "$1" -- podman image exists "$IMAGE"
   log "$1 is ready"
 }
