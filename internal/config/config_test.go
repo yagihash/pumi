@@ -1,0 +1,72 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const valid = `{
+  "github_app": {"client_id": "Iv23abc", "installation_id": 1, "private_key_credential": "github-app-key"},
+  "incus": {"instance": "pumi-runner"},
+  "max_runners": 4,
+  "state_dir": "/var/lib/pumi",
+  "targets": [
+    {"repository": "yagihash/rivus", "scale_set": "tuna-rivus", "min_idle": 1, "max_runners": 2},
+    {"repository": "yagihash/rivus-bench", "scale_set": "tuna-rivus-bench", "max_runners": 3}
+  ]
+}`
+
+func TestParseValid(t *testing.T) {
+	c, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Incus.Command != "incus" || c.Runner.Image != "ghcr.io/actions/actions-runner:latest" || c.Runner.PidsLimit != 4096 || c.Runner.ImageRefreshHours != 24 {
+		t.Fatalf("defaults not applied: %+v", c)
+	}
+	if got := c.Targets[0].GitHubConfigURL(); got != "https://github.com/yagihash/rivus" {
+		t.Fatalf("GitHubConfigURL = %q", got)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := map[string]string{
+		"unknown field":   strings.Replace(valid, `"max_runners": 4`, `"max_runner": 4`, 1),
+		"both keys":       strings.Replace(valid, `"private_key_credential": "github-app-key"`, `"private_key_credential": "k", "private_key_file": "/k"`, 1),
+		"credential path": strings.Replace(valid, `"github-app-key"`, `"../key"`, 1),
+		"min over max":    strings.Replace(valid, `"min_idle": 1, "max_runners": 2`, `"min_idle": 3, "max_runners": 2`, 1),
+		"bad repo":        strings.Replace(valid, `yagihash/rivus"`, `yagihash"`, 1),
+		"dup scale set":   strings.Replace(valid, `"tuna-rivus-bench"`, `"tuna-rivus"`, 1),
+		"bad scale set":   strings.Replace(valid, `"tuna-rivus"`, `"Tuna Rivus"`, 1),
+		"positional arg":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"extra_podman_args": ["sh"]}`, 1),
+		"trailing data":   valid + "{}",
+	}
+	for name, in := range cases {
+		if _, err := Parse([]byte(in)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestPrivateKeyFromCredential(t *testing.T) {
+	dir := t.TempDir()
+	pem := "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n"
+	if err := os.WriteFile(filepath.Join(dir, "github-app-key"), []byte(pem), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	c, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.PrivateKey()
+	if err != nil || got != pem {
+		t.Fatalf("PrivateKey = %q, %v", got, err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	if _, err := c.PrivateKey(); err == nil {
+		t.Fatal("no error without $CREDENTIALS_DIRECTORY")
+	}
+}

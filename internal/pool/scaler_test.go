@@ -1,0 +1,273 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/actions/scaleset"
+
+	"github.com/yagihash/pumi/internal/config"
+	"github.com/yagihash/pumi/internal/podman"
+	"github.com/yagihash/pumi/internal/state"
+)
+
+type fakeClient struct {
+	mu      sync.Mutex
+	nextID  int
+	removed []int64
+}
+
+func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	return &scaleset.RunnerScaleSetJitRunnerConfig{
+		Runner:           &scaleset.RunnerReference{ID: f.nextID, Name: s.Name},
+		EncodedJITConfig: "jit-" + s.Name,
+	}, nil
+}
+
+func (f *fakeClient) RemoveRunner(_ context.Context, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, id)
+	return nil
+}
+
+type fakeRuntime struct {
+	mu         sync.Mutex
+	containers map[string]bool
+	failStart  bool
+}
+
+func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failStart {
+		return errors.New("boom")
+	}
+	f.containers[s.Name] = true
+	return nil
+}
+
+func (f *fakeRuntime) Remove(_ context.Context, names ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, n := range names {
+		delete(f.containers, n)
+	}
+	return nil
+}
+
+func (f *fakeRuntime) List(_ context.Context, scaleSet string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for n := range f.containers {
+		if strings.HasPrefix(n, "pumi-"+scaleSet+"-") {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+type fakeStore struct {
+	mu   sync.Mutex
+	recs map[string]state.Runner
+}
+
+func (f *fakeStore) Put(r state.Runner) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recs[r.Name] = r
+	return nil
+}
+
+func (f *fakeStore) Delete(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.recs, name)
+	return nil
+}
+
+type fakeAcquirer struct{ ids []int64 }
+
+func (f *fakeAcquirer) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
+	f.ids = append(f.ids, ids...)
+	return ids, nil
+}
+
+func newTestScaler(t *testing.T, target config.Target, capacity *Capacity) (*Scaler, *fakeClient, *fakeRuntime, *fakeStore) {
+	t.Helper()
+	c := &fakeClient{}
+	rt := &fakeRuntime{containers: map[string]bool{}}
+	st := &fakeStore{recs: map[string]state.Runner{}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := NewScaler(target, config.Runner{Image: "img", PidsLimit: 10}, 7, c, rt, st, capacity, log)
+	s.SetAcquirer(&fakeAcquirer{})
+	return s, c, rt, st
+}
+
+func stats(assigned int) *scaleset.RunnerScaleSetMessage {
+	return &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: assigned}}
+}
+
+func TestScaleUpToAssignedPlusIdleWithinCaps(t *testing.T) {
+	capacity := NewCapacity(10)
+	s, _, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 3}, capacity)
+	ctx := context.Background()
+
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, busy := s.Counts(); idle != 1 || busy != 0 {
+		t.Fatalf("idle=%d busy=%d, want 1 idle", idle, busy)
+	}
+	if err := s.Scale(ctx, stats(5)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, _ := s.Counts(); idle != 3 {
+		t.Fatalf("idle=%d, want the target cap 3", idle)
+	}
+	if len(rt.containers) != 3 || len(st.recs) != 3 || capacity.Used() != 3 {
+		t.Fatalf("containers=%d records=%d used=%d", len(rt.containers), len(st.recs), capacity.Used())
+	}
+}
+
+func TestSharedCapAndJobLifecycle(t *testing.T) {
+	capacity := NewCapacity(2)
+	a, _, rtA, stA := newTestScaler(t, config.Target{Repository: "o/a", ScaleSet: "a", MaxRunners: 5}, capacity)
+	b, _, _, _ := newTestScaler(t, config.Target{Repository: "o/b", ScaleSet: "b", MaxRunners: 5}, capacity)
+	ctx := context.Background()
+
+	if err := a.Scale(ctx, stats(2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Scale(ctx, stats(1)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, _ := b.Counts(); idle != 0 {
+		t.Fatalf("b started %d runners over the shared cap", idle)
+	}
+
+	var name string
+	for n := range rtA.containers {
+		name = n
+		break
+	}
+	started := &scaleset.RunnerScaleSetMessage{JobStartedMessages: []*scaleset.JobStarted{{RunnerName: name}}}
+	if err := a.Scale(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	if _, busy := a.Counts(); busy != 1 {
+		t.Fatalf("busy=%d, want 1", busy)
+	}
+
+	done := &scaleset.RunnerScaleSetMessage{
+		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: name, Result: "succeeded"}},
+		Statistics:           &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+	}
+	if err := a.Scale(ctx, done); err != nil {
+		t.Fatal(err)
+	}
+	if rtA.containers[name] || stA.recs[name].Name != "" {
+		t.Fatal("the runner of the completed job was not removed")
+	}
+	// The freed slot goes to b at its next reconcile.
+	b.Reconcile(ctx)
+	if idle, _ := b.Counts(); idle != 1 {
+		t.Fatalf("b has %d runners, want 1 after a slot was freed", idle)
+	}
+	if capacity.Used() != 2 {
+		t.Fatalf("used=%d", capacity.Used())
+	}
+}
+
+func TestAcquireJobs(t *testing.T) {
+	s, _, _, _ := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 1}, NewCapacity(1))
+	acq := &fakeAcquirer{}
+	s.SetAcquirer(acq)
+	msg := &scaleset.RunnerScaleSetMessage{JobAvailableMessages: []*scaleset.JobAvailable{
+		{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 11}},
+		{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 12}},
+	}}
+	if err := s.Scale(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(acq.ids) != 2 || acq.ids[0] != 11 || acq.ids[1] != 12 {
+		t.Fatalf("acquired %v", acq.ids)
+	}
+}
+
+func TestFailedStartReleasesSlotAndCleansUp(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	rt.failStart = true
+	if err := s.Scale(context.Background(), stats(0)); err != nil {
+		t.Fatalf("a failed start must not stop the listener: %v", err)
+	}
+	if capacity.Used() != 0 || len(st.recs) != 0 || len(c.removed) != 1 {
+		t.Fatalf("used=%d records=%d removed=%v", capacity.Used(), len(st.recs), c.removed)
+	}
+	rt.failStart = false
+	s.Reconcile(context.Background())
+	if idle, _ := s.Counts(); idle != 1 {
+		t.Fatalf("reconcile did not retry: idle=%d", idle)
+	}
+}
+
+func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	for n := range rt.containers {
+		name = n
+	}
+	// The container disappears (the runner crashed), and a stray container of the scale set shows up.
+	delete(rt.containers, name)
+	rt.containers["pumi-a-stray"] = true
+
+	s.Reconcile(ctx) // within the grace period: kept
+	if _, ok := st.recs[name]; !ok {
+		t.Fatal("forgotten within the grace period")
+	}
+	if rt.containers["pumi-a-stray"] {
+		t.Fatal("stray container not removed")
+	}
+
+	now = now.Add(vanishGrace + time.Second)
+	s.Reconcile(ctx)
+	if _, ok := st.recs[name]; ok {
+		t.Fatal("vanished runner still recorded")
+	}
+	if len(c.removed) != 1 {
+		t.Fatalf("registration not removed: %v", c.removed)
+	}
+	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
+		t.Fatalf("not replaced: idle=%d used=%d", idle, capacity.Used())
+	}
+}
+
+func TestShutdownRemovesEverything(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 2, MaxRunners: 2}, capacity)
+	if err := s.Scale(context.Background(), stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	s.Shutdown(context.Background())
+	if len(rt.containers) != 0 || len(st.recs) != 0 || capacity.Used() != 0 || len(c.removed) != 2 {
+		t.Fatalf("containers=%d records=%d used=%d removed=%v", len(rt.containers), len(st.recs), capacity.Used(), c.removed)
+	}
+}

@@ -1,0 +1,297 @@
+// Package pool runs the runner scale sets: one listener per target, runner containers started on demand (and a few waiting,
+// min_idle), each used for one job and then removed, under one cap for all targets.
+package pool
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/actions/scaleset"
+	"github.com/actions/scaleset/listener"
+
+	"github.com/yagihash/pumi/internal/config"
+	"github.com/yagihash/pumi/internal/podman"
+	"github.com/yagihash/pumi/internal/state"
+)
+
+// RegistrationClient is the part of *scaleset.Client that the scaler uses.
+type RegistrationClient interface {
+	GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, scaleSetID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
+	RemoveRunner(ctx context.Context, runnerID int64) error
+}
+
+// JobAcquirer is the part of the message session that acquires jobs.
+type JobAcquirer interface {
+	AcquireJobs(ctx context.Context, requestIDs []int64) ([]int64, error)
+}
+
+// Runtime is where the runner containers run.
+type Runtime interface {
+	Start(ctx context.Context, s podman.Spec) error
+	Remove(ctx context.Context, names ...string) error
+	List(ctx context.Context, scaleSet string) ([]string, error)
+}
+
+// Store records the runners, for the cleanup after a crash.
+type Store interface {
+	Put(r state.Runner) error
+	Delete(name string) error
+}
+
+// vanishGrace is how long a runner may be missing from the VM's container list before it is taken as gone. A container is
+// listed as soon as `podman run` returns, so this only covers a list taken while the runner was being started.
+const vanishGrace = 90 * time.Second
+
+type runnerInfo struct {
+	id      int
+	busy    bool
+	started time.Time
+}
+
+// Scaler keeps the runners of one target. It implements listener.Scaler.
+type Scaler struct {
+	target     config.Target
+	runner     config.Runner
+	scaleSetID int
+	client     RegistrationClient
+	rt         Runtime
+	store      Store
+	capacity   *Capacity
+	log        *slog.Logger
+	now        func() time.Time
+
+	mu       sync.Mutex
+	acquirer JobAcquirer
+	runners  map[string]*runnerInfo
+	assigned int
+}
+
+var _ listener.Scaler = (*Scaler)(nil)
+
+// NewScaler returns the scaler of target, whose scale set is scaleSetID.
+func NewScaler(target config.Target, runner config.Runner, scaleSetID int, client RegistrationClient, rt Runtime, store Store, capacity *Capacity, log *slog.Logger) *Scaler {
+	return &Scaler{
+		target: target, runner: runner, scaleSetID: scaleSetID,
+		client: client, rt: rt, store: store, capacity: capacity, log: log,
+		now:     time.Now,
+		runners: map[string]*runnerInfo{},
+	}
+}
+
+// SetAcquirer sets the message session to acquire jobs with. A new session is made when the listener restarts.
+func (s *Scaler) SetAcquirer(a JobAcquirer) {
+	s.mu.Lock()
+	s.acquirer = a
+	s.mu.Unlock()
+}
+
+// Scale handles one message of the scale set. An error makes the listener stop (and the caller restart it), and the
+// message is delivered again; so only a failure that a retry can fix is returned. Starting runners is not: a runner that
+// could not start is retried by Reconcile.
+func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+	if msg == nil {
+		return nil
+	}
+	// Acquire first, so that the jobs are ours as early as possible. Acquiring a job again (a message delivered again) is a no-op.
+	if len(msg.JobAvailableMessages) > 0 {
+		ids := make([]int64, 0, len(msg.JobAvailableMessages))
+		for _, j := range msg.JobAvailableMessages {
+			ids = append(ids, j.RunnerRequestID)
+		}
+		s.mu.Lock()
+		a := s.acquirer
+		s.mu.Unlock()
+		if a == nil {
+			return errors.New("no message session to acquire jobs with")
+		}
+		if _, err := a.AcquireJobs(ctx, ids); err != nil {
+			return fmt.Errorf("acquire jobs: %w", err)
+		}
+	}
+
+	s.mu.Lock()
+	for _, j := range msg.JobStartedMessages {
+		if r, ok := s.runners[j.RunnerName]; ok {
+			r.busy = true
+		}
+		s.log.Info("job started", "runner", j.RunnerName, "repository", j.RepositoryName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
+	}
+	for _, j := range msg.JobCompletedMessages {
+		s.log.Info("job completed", "runner", j.RunnerName, "result", j.Result, "job", j.JobDisplayName, "run_id", j.WorkflowRunID)
+		// The ephemeral runner removes its own registration when its job ends.
+		s.retireLocked(ctx, j.RunnerName, false)
+	}
+	if msg.Statistics != nil {
+		s.assigned = msg.Statistics.TotalAssignedJobs
+	}
+	s.mu.Unlock()
+
+	s.ensure(ctx)
+	return nil
+}
+
+// desiredLocked is how many runners the target wants now: the jobs assigned to it, plus the idle ones, up to its cap.
+func (s *Scaler) desiredLocked() int {
+	return min(s.target.MaxRunners, s.target.MinIdle+s.assigned)
+}
+
+// ensure starts runners until the target has as many as it wants, or the shared cap is reached.
+func (s *Scaler) ensure(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.runners) < s.desiredLocked() {
+		if ctx.Err() != nil {
+			return
+		}
+		if !s.capacity.TryAcquire() {
+			s.log.Debug("shared cap reached; waiting for a free slot", "have", len(s.runners), "want", s.desiredLocked())
+			return
+		}
+		if err := s.startLocked(ctx); err != nil {
+			s.capacity.Release()
+			s.log.Error("start runner", "error", err)
+			return
+		}
+	}
+}
+
+func randomSuffix() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b) // crypto/rand.Read never fails (Go 1.24+)
+	return hex.EncodeToString(b)
+}
+
+func (s *Scaler) startLocked(ctx context.Context) error {
+	name := "pumi-" + s.target.ScaleSet + "-" + randomSuffix()
+	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
+	if err != nil {
+		return fmt.Errorf("generate JIT config: %w", err)
+	}
+	id := 0
+	if jit.Runner != nil {
+		id = jit.Runner.ID
+	}
+	// Record first: if pumi dies between here and the end, the next start removes what is left.
+	if err := s.store.Put(state.Runner{Name: name, Repository: s.target.Repository, ScaleSet: s.target.ScaleSet, RunnerID: id}); err != nil {
+		s.removeRegistration(ctx, name, id)
+		return fmt.Errorf("record runner: %w", err)
+	}
+	spec := podman.Spec{
+		Name: name, ScaleSet: s.target.ScaleSet, Image: s.runner.Image,
+		Memory: s.runner.Memory, CPUs: s.runner.CPUs, PidsLimit: s.runner.PidsLimit, Extra: s.runner.ExtraPodmanArgs,
+		JITConfig: jit.EncodedJITConfig,
+	}
+	if err := s.rt.Start(ctx, spec); err != nil {
+		// `podman run` may have created the container before failing.
+		if rerr := s.rt.Remove(context.WithoutCancel(ctx), name); rerr != nil {
+			s.log.Warn("remove container after a failed start", "runner", name, "error", rerr)
+		}
+		s.removeRegistration(ctx, name, id)
+		if derr := s.store.Delete(name); derr != nil {
+			s.log.Warn("delete runner record", "runner", name, "error", derr)
+		}
+		return fmt.Errorf("start container: %w", err)
+	}
+	s.runners[name] = &runnerInfo{id: id, started: s.now()}
+	s.log.Info("runner started", "runner", name, "runner_id", id, "runners", len(s.runners), "shared_used", s.capacity.Used())
+	return nil
+}
+
+func (s *Scaler) removeRegistration(ctx context.Context, name string, id int) {
+	if id == 0 {
+		return
+	}
+	err := s.client.RemoveRunner(context.WithoutCancel(ctx), int64(id))
+	if err != nil && !errors.Is(err, scaleset.NotFoundError) && !errors.Is(err, scaleset.RunnerNotFoundError) {
+		s.log.Warn("remove runner registration", "runner", name, "runner_id", id, "error", err)
+	}
+}
+
+// retireLocked stops tracking the runner name and removes its container (and its registration when removeReg). A runner
+// that is not tracked is left alone: the message was delivered again, or the runner is not ours.
+func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) {
+	r, ok := s.runners[name]
+	if !ok {
+		return
+	}
+	delete(s.runners, name)
+	s.capacity.Release()
+	ctx = context.WithoutCancel(ctx)
+	if err := s.rt.Remove(ctx, name); err != nil {
+		s.log.Warn("remove container", "runner", name, "error", err)
+	}
+	if removeReg {
+		s.removeRegistration(ctx, name, r.id)
+	}
+	if err := s.store.Delete(name); err != nil {
+		s.log.Warn("delete runner record", "runner", name, "error", err)
+	}
+	s.log.Info("runner removed", "runner", name, "busy", r.busy, "runners", len(s.runners), "shared_used", s.capacity.Used())
+}
+
+// Reconcile compares the runners with the containers in the VM: a runner whose container is gone (it exited without a
+// job-completed message, or crashed) is forgotten and its registration removed; a container that is not tracked is removed.
+// Then it starts runners up to what the target wants, which also retries runners that failed to start and takes slots
+// that other targets freed.
+func (s *Scaler) Reconcile(ctx context.Context) {
+	names, err := s.rt.List(ctx, s.target.ScaleSet)
+	if err != nil {
+		s.log.Warn("list containers", "error", err)
+	} else {
+		present := make(map[string]bool, len(names))
+		for _, n := range names {
+			present[n] = true
+		}
+		s.mu.Lock()
+		now := s.now()
+		for name, r := range s.runners {
+			if !present[name] && now.Sub(r.started) > vanishGrace {
+				s.log.Info("runner container is gone", "runner", name, "busy", r.busy)
+				s.retireLocked(ctx, name, true)
+			}
+		}
+		var stray []string
+		for _, n := range names {
+			if _, ok := s.runners[n]; !ok {
+				stray = append(stray, n)
+			}
+		}
+		s.mu.Unlock()
+		if len(stray) > 0 {
+			s.log.Info("removing untracked containers", "names", stray)
+			if err := s.rt.Remove(ctx, stray...); err != nil {
+				s.log.Warn("remove untracked containers", "error", err)
+			}
+		}
+	}
+	s.ensure(ctx)
+}
+
+// Shutdown removes every runner of the target: containers and registrations. Jobs that are running are cut off.
+func (s *Scaler) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name := range s.runners {
+		s.retireLocked(ctx, name, true)
+	}
+}
+
+// Counts returns the idle and busy runners.
+func (s *Scaler) Counts() (idle, busy int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.runners {
+		if r.busy {
+			busy++
+		} else {
+			idle++
+		}
+	}
+	return idle, busy
+}

@@ -1,0 +1,70 @@
+# pumi: ephemeral GitHub Actions runners (runner scale sets) as podman containers in the Incus VM.
+#
+# Install:
+#   install -m 0755 pumi /usr/local/bin/pumi
+#   install -m 0644 pumi.service /etc/systemd/system/pumi.service
+#   install -m 0644 config.json /etc/pumi/config.json        (no secret in it)
+#   systemd-creds encrypt --with-key=tpm2 --name=github-app-key <app key>.pem /etc/credstore.encrypted/pumi-github-app-key
+#   systemctl daemon-reload && systemctl enable --now pumi
+#
+# The App's private key exists on this host only as the TPM2-sealed credential above. systemd decrypts it into a
+# private, memory-backed $CREDENTIALS_DIRECTORY for this service only.
+[Unit]
+Description=pumi: ephemeral GitHub Actions runners
+Documentation=https://github.com/yagihash/pumi
+Wants=network-online.target
+After=network-online.target incus.service incus.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/pumi -config /etc/pumi/config.json
+LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key
+Restart=on-failure
+RestartSec=15s
+# On stop, pumi removes its runners (containers and registrations) itself; give it time, and signal only pumi first so that
+# the `incus exec` it runs for the cleanup are not killed under it.
+KillMode=mixed
+TimeoutStopSec=150s
+
+# A user of its own. incus-admin is needed for `incus exec` into the Runner VM: it is root-equivalent on this host, so pumi
+# listens on nothing and only talks out to GitHub.
+User=pumi
+Group=pumi
+SupplementaryGroups=incus-admin
+StateDirectory=pumi
+StateDirectoryMode=0700
+# The incus CLI keeps its client configuration here (pumi has no home directory).
+Environment=INCUS_CONF=%S/pumi/incus-cli
+UMask=0077
+
+# Sandbox.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# A refused system call fails with EPERM instead of killing the process (Go's runtime probes some and copes with a refusal).
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

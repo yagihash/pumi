@@ -18,6 +18,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      code: ${{ steps.filter.outputs.code }}
       workflows: ${{ steps.filter.outputs.workflows }}
     steps:
       - uses: cicd-sensor/cicd-sensor-action@2bc31a18949a77cd5f5bd452f24f00fbb507cdf6 # v0.0.41
@@ -35,6 +36,16 @@ jobs:
         with:
           token: ${{ github.token }}
           filters: |
+            # The Go code and what builds it: the job go (vet, tests) and the job release-build (the release archives, as a check).
+            code:
+              - '**/*.go'
+              - 'go.mod'
+              - 'go.sum'
+              - 'scripts/**'
+              - 'deploy/**'
+              - 'LICENSE'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/release.yml'
             # ghalint / arbitre の検査対象（と、その設定）だけを見る。.github/ 配下でも CODEOWNERS や release.yml などでは走らせない。
             workflows:
               - '.github/workflows/**'
@@ -49,6 +60,54 @@ jobs:
               - 'ghalint.yml'
               - '.github/ghalint.yaml'
               - '.github/ghalint.yml'
+
+  # gofmt, go vet and the tests (with the race detector).
+  go:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "not gofmt-ed:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  # The release archives of the head of the pull request, built the same way as for a release (release.yml), as a check:
+  # a dependency whose license is not allowed, or a build that fails, shows here and not at the release.
+  release-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: scripts/build-release-archives.sh 0.0.0-check
 
   check-actions-security:
     needs: changes
@@ -72,7 +131,7 @@ jobs:
   # when they passed or were skipped (no workflow changed). A job added above has to be added here.
   ci-ok:
     if: always()
-    needs: [changes, check-actions-security]
+    needs: [changes, go, release-build, check-actions-security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -81,4 +140,6 @@ jobs:
         with:
           needs: ${{ toJSON(needs) }}
           filter-job: changes
-          filter-outputs: workflows
+          filter-outputs: |
+            code
+            workflows

@@ -1,0 +1,139 @@
+name: release
+
+# Puts the binaries on the Release of a tag and publishes it.
+#
+# tagpr (tagpr.yml) makes the tag and the GitHub Release as a draft (.tagpr: release = draft) when the release pull request is
+# merged. The tag must be pushed by the App of the ghmint token, not by GITHUB_TOKEN: a push by GITHUB_TOKEN starts no workflow.
+#
+# Immutable releases: once published, no asset can be added or replaced. So every asset goes onto the draft first, and the
+# Release is published once at the end. If a job fails, the Release stays a draft: fix it and use "Re-run failed jobs".
+# A run after the Release was published (only the check of the release attestation failed) builds and attests nothing:
+# published assets cannot change, and a new build would only be a different file. It runs the check again.
+#
+# Two things can be verified:
+#   - build provenance (actions/attest): this workflow of this repository built it from this tag
+#       gh attestation verify pumi_X.Y.Z_linux_amd64.tar.gz --repo yagihash/pumi --signer-workflow yagihash/pumi/.github/workflows/release.yml
+#   - release attestation (made by immutable releases at publishing): the file is the asset of that tag's Release
+#       gh release verify-asset vX.Y.Z pumi_X.Y.Z_linux_amd64.tar.gz --repo yagihash/pumi
+#
+# Three jobs, so that each permission is where it is needed only:
+#   - release-build: runs the build (go install and scripts/build-release-archives.sh, code from outside). contents: read only.
+#   - release-attest: signs and stores the build provenance (id-token, attestations). Runs no code from outside.
+#   - release-binaries: uploads to the draft and publishes it (contents: write), and checks the release attestation.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: scripts/build-release-archives.sh "${TAG#v}" "${GITHUB_SHA}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: |
+            dist/*.tar.gz
+            dist/*_checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release-attest:
+    needs: release-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # build provenance (Sigstore)
+      attestations: write # store the build provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*_checksums.txt
+
+  release-binaries:
+    needs: release-attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # upload to the draft Release and publish it
+    steps:
+      # tagpr pushes the tag first and makes the draft Release right after; this run may start in between.
+      - id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 12); do
+            if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+              echo "draft=${draft}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "no Release for ${TAG} (tagpr makes it as a draft)" >&2
+          exit 1
+      - if: steps.state.outputs.draft == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      # --clobber is for a run again after a failure while the Release was still a draft.
+      - name: Upload to the draft and publish
+        if: steps.state.outputs.draft == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/*.tar.gz dist/*_checksums.txt --clobber
+          gh release edit "$TAG" --draft=false
+      # The release attestation is made at publishing and may not be visible at once: check a few times.
+      # Also check that the assets are all there (2 archives and the checksums), for a run on a published Release.
+      - name: Verify the release attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          n=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".tar.gz") or endswith("_checksums.txt"))] | length')
+          if [ "$n" -ne 3 ]; then
+            echo "the Release of ${TAG} has ${n} of the 3 expected assets (2 archives and the checksums)" >&2
+            exit 1
+          fi
+          for _ in 1 2 3 4 5 6; do
+            if gh release verify "$TAG"; then exit 0; fi
+            sleep 10
+          done
+          echo "the release attestation of ${TAG} could not be verified (the Release is already published; use 'Re-run failed jobs' to retry this check)" >&2
+          exit 1
