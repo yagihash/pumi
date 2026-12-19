@@ -111,7 +111,7 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		if r, ok := s.runners[j.RunnerName]; ok {
 			r.busy = true
 		}
-		s.log.Info("job started", "runner", j.RunnerName, "repository", j.RepositoryName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
+		s.log.Info("job started", "runner", j.RunnerName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
 	}
 	if len(msg.JobCompletedMessages) > 0 {
 		cctx, cancel := cleanupContext(ctx)

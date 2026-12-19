@@ -103,7 +103,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
 		}
-		log := m.log.With("repository", t.Repository, "scale_set", t.ScaleSet, "scale_set_id", ss.ID)
+		log := targetLogger(m.log, t, ss.ID)
 		log.Info("scale set ready", "labels", labelNames(ss.Labels))
 		runs = append(runs, &targetRun{
 			t: t, client: c, scaleSet: ss, log: log,
@@ -288,4 +288,11 @@ func (m *Manager) refreshImage(ctx context.Context) {
 		}
 		m.log.Info("runner image refreshed", "image", m.cfg.Runner.Image)
 	}
+}
+
+// targetLogger adds the attributes that identify a target to every record.
+// Records written with the returned logger must not repeat these keys:
+// slog does not merge them, so a JSON line would hold the same key twice.
+func targetLogger(base *slog.Logger, t config.Target, scaleSetID int) *slog.Logger {
+	return base.With("repository", t.Repository, "scale_set", t.ScaleSet, "scale_set_id", scaleSetID)
 }
