@@ -14,12 +14,41 @@ import (
 )
 
 type Config struct {
-	GitHubApp  GitHubApp `json:"github_app"`
-	Incus      Incus     `json:"incus"`
-	Runner     Runner    `json:"runner"`
-	MaxRunners int       `json:"max_runners"`
-	Targets    []Target  `json:"targets"`
-	StateDir   string    `json:"state_dir"`
+	GitHubApp   GitHubApp   `json:"github_app"`
+	Incus       Incus       `json:"incus"`
+	Runner      Runner      `json:"runner"`
+	MaxRunners  int         `json:"max_runners"`
+	Targets     []Target    `json:"targets"`
+	AutoTargets AutoTargets `json:"auto_targets"`
+	StateDir    string      `json:"state_dir"`
+}
+
+// AutoTargets makes a target of every repository the App is installed on.
+type AutoTargets struct {
+	Enabled        bool     `json:"enabled"`
+	ScaleSet       string   `json:"scale_set"`
+	Labels         []string `json:"labels"`
+	MinIdle        int      `json:"min_idle"`
+	MaxRunners     int      `json:"max_runners"`
+	Exclude        []string `json:"exclude"`
+	RefreshMinutes int      `json:"refresh_minutes"`
+}
+
+const DefaultAutoScaleSet = "pumi-small"
+
+// Target returns the target that a repository gets from a.
+func (a AutoTargets) Target(repository string) Target {
+	return Target{Repository: repository, ScaleSet: a.ScaleSet, Labels: a.Labels, MinIdle: a.MinIdle, MaxRunners: a.MaxRunners}
+}
+
+// Excluded reports whether repository is in a.Exclude (compared without regard to case).
+func (a AutoTargets) Excluded(repository string) bool {
+	for _, e := range a.Exclude {
+		if strings.EqualFold(e, repository) {
+			return true
+		}
+	}
+	return false
 }
 
 type GitHubApp struct {
@@ -103,6 +132,14 @@ func (c *Config) defaults() {
 	if c.Runner.PidsLimit == 0 {
 		c.Runner.PidsLimit = 4096
 	}
+	if c.AutoTargets.Enabled {
+		if c.AutoTargets.ScaleSet == "" {
+			c.AutoTargets.ScaleSet = DefaultAutoScaleSet
+		}
+		if c.AutoTargets.RefreshMinutes == 0 {
+			c.AutoTargets.RefreshMinutes = 10
+		}
+	}
 	if c.StateDir == "" {
 		if d := os.Getenv("STATE_DIRECTORY"); d != "" {
 			c.StateDir = strings.SplitN(d, ":", 2)[0]
@@ -148,28 +185,15 @@ func (c *Config) Validate() error {
 	if !filepath.IsAbs(c.StateDir) {
 		add("state_dir must be an absolute path: %q", c.StateDir)
 	}
-	if len(c.Targets) == 0 {
-		add("at least one target is required")
+	if len(c.Targets) == 0 && !c.AutoTargets.Enabled {
+		add("at least one target is required (or auto_targets.enabled)")
 	}
 	for i, t := range c.Targets {
 		p := fmt.Sprintf("targets[%d]", i)
 		if !repoRe.MatchString(t.Repository) {
 			add("%s.repository must be owner/name: %q", p, t.Repository)
 		}
-		if !scaleSetRe.MatchString(t.ScaleSet) {
-			add("%s.scale_set must be lower-case letters, digits and '-', at most 40: %q", p, t.ScaleSet)
-		}
-		if t.MaxRunners <= 0 {
-			add("%s.max_runners must be at least 1", p)
-		}
-		if t.MinIdle < 0 || t.MinIdle > t.MaxRunners {
-			add("%s.min_idle must be between 0 and max_runners", p)
-		}
-		for _, l := range t.Labels {
-			if l == "" || strings.ContainsAny(l, ", \t\n") {
-				add("%s.labels has an invalid label: %q", p, l)
-			}
-		}
+		validateScaling(add, p, t.ScaleSet, t.Labels, t.MinIdle, t.MaxRunners)
 	}
 	sumIdle := 0
 	for _, t := range c.Targets {
@@ -177,6 +201,24 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxRunners > 0 && sumIdle > c.MaxRunners {
 		add("the min_idle of all targets add up to %d, over max_runners %d", sumIdle, c.MaxRunners)
+	}
+	if a := c.AutoTargets; a.Enabled {
+		validateScaling(add, "auto_targets", a.ScaleSet, a.Labels, a.MinIdle, a.MaxRunners)
+		if a.RefreshMinutes < 1 {
+			add("auto_targets.refresh_minutes must be at least 1")
+		}
+		for i, e := range a.Exclude {
+			if !repoRe.MatchString(e) {
+				add("auto_targets.exclude[%d] must be owner/name: %q", i, e)
+			}
+		}
+		// The min_idle of the automatic targets is not checked against max_runners for all of them: their number is
+		// not known here. One of them must fit next to the targets; pumi warns when more do not.
+		if c.MaxRunners > 0 && a.MinIdle > 0 && sumIdle+a.MinIdle > c.MaxRunners {
+			add("the min_idle of all targets and of auto_targets add up to %d, over max_runners %d", sumIdle+a.MinIdle, c.MaxRunners)
+		}
+	} else if a.ScaleSet != "" || len(a.Labels) > 0 || a.MinIdle != 0 || a.MaxRunners != 0 || len(a.Exclude) > 0 || a.RefreshMinutes != 0 {
+		add("auto_targets has settings but is not enabled; set auto_targets.enabled to true, or remove auto_targets")
 	}
 	keys := map[string]int{}
 	ids := map[string]int{}
@@ -192,6 +234,23 @@ func (c *Config) Validate() error {
 		ids[t.ID()] = i
 	}
 	return errors.Join(errs...)
+}
+
+func validateScaling(add func(string, ...any), p, scaleSet string, labels []string, minIdle, maxRunners int) {
+	if !scaleSetRe.MatchString(scaleSet) {
+		add("%s.scale_set must be lower-case letters, digits and '-', at most 40: %q", p, scaleSet)
+	}
+	if maxRunners <= 0 {
+		add("%s.max_runners must be at least 1", p)
+	}
+	if minIdle < 0 || minIdle > maxRunners {
+		add("%s.min_idle must be between 0 and max_runners", p)
+	}
+	for _, l := range labels {
+		if l == "" || strings.ContainsAny(l, ", \t\n") {
+			add("%s.labels has an invalid label: %q", p, l)
+		}
+	}
 }
 
 func (c *Config) PrivateKey() (string, error) {

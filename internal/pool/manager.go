@@ -15,6 +15,7 @@ import (
 	"github.com/actions/scaleset/listener"
 
 	"github.com/yagihash/pumi/internal/config"
+	"github.com/yagihash/pumi/internal/github"
 	"github.com/yagihash/pumi/internal/podman"
 	"github.com/yagihash/pumi/internal/state"
 )
@@ -48,6 +49,12 @@ type Manager struct {
 	log     *slog.Logger
 	version string
 	commit  string
+
+	key     string
+	targets *targetSet
+
+	mu      sync.Mutex
+	clients map[string]*scaleset.Client // by lower-case repository
 }
 
 func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*Manager, error) {
@@ -55,7 +62,7 @@ func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*
 	if err != nil {
 		return nil, fmt.Errorf("open state dir: %w", err)
 	}
-	return &Manager{
+	m := &Manager{
 		cfg:     cfg,
 		rt:      podman.New(cfg.Incus.Command, cfg.Incus.Instance),
 		store:   store,
@@ -63,15 +70,10 @@ func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*
 		log:     log,
 		version: version,
 		commit:  commit,
-	}, nil
-}
-
-type targetRun struct {
-	t        config.Target
-	client   *scaleset.Client
-	scaleSet *scaleset.RunnerScaleSet
-	scaler   *Scaler
-	log      *slog.Logger
+		clients: map[string]*scaleset.Client{},
+	}
+	m.targets = newTargetSet(m, log)
+	return m, nil
 }
 
 func (m *Manager) Run(ctx context.Context) error {
@@ -79,28 +81,32 @@ func (m *Manager) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	m.key = key
 
-	clients := map[string]*scaleset.Client{}
-	regs := map[string]RegistrationClient{}
 	for _, t := range m.cfg.Targets {
-		repo := strings.ToLower(t.Repository)
-		if _, ok := clients[repo]; ok {
-			continue
-		}
-		c, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
-			GitHubConfigURL: t.GitHubConfigURL(),
-			GitHubAppAuth: scaleset.GitHubAppAuth{
-				ClientID:       m.cfg.GitHubApp.ClientID,
-				InstallationID: m.cfg.GitHubApp.InstallationID,
-				PrivateKey:     key,
-			},
-			SystemInfo: m.systemInfo(0),
-		})
-		if err != nil {
+		if _, err := m.client(t.Repository); err != nil {
 			return fmt.Errorf("client for %s: %w", t.Repository, err)
 		}
-		clients[repo] = c
-		regs[repo] = c
+	}
+
+	var inst Installation
+	var auto []config.Target
+	if m.cfg.AutoTargets.Enabled {
+		app, err := github.NewApp(m.cfg.GitHubApp.ClientID, m.cfg.GitHubApp.InstallationID, key, "", "pumi/"+m.version)
+		if err != nil {
+			return err
+		}
+		inst = app
+		auto, err = autoTargets(ctx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
+		if err != nil {
+			m.log.Error("list the auto targets; serving the targets of the configuration only until the next refresh", "error", err)
+		}
+		for _, t := range auto {
+			// Clients for the auto targets let the sweep remove the registrations an earlier run left in them.
+			if _, err := m.client(t.Repository); err != nil {
+				m.log.Error("client for an auto target", "repository", t.Repository, "error", err)
+			}
+		}
 	}
 
 	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
@@ -108,46 +114,185 @@ func (m *Manager) Run(ctx context.Context) error {
 		return fmt.Errorf("pull runner image: %w", err)
 	}
 
-	if err := m.sweep(ctx, regs); err != nil {
+	if err := m.sweep(ctx, m.registrationClients()); err != nil {
 		return err
 	}
 
-	runs := make([]*targetRun, 0, len(m.cfg.Targets))
-	scalers := make([]*Scaler, 0, len(m.cfg.Targets))
 	for _, t := range m.cfg.Targets {
-		c := clients[strings.ToLower(t.Repository)]
-		ss, err := ensureScaleSet(ctx, c, t)
-		if err != nil {
+		if err := m.targets.add(ctx, t); err != nil {
+			m.stopTargets(ctx)
 			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
 		}
-		log := targetLogger(m.log, t, ss.ID)
-		log.Info("scale set ready", "labels", labelNames(ss.Labels))
-		runs = append(runs, &targetRun{
-			t: t, client: c, scaleSet: ss, log: log,
-			scaler: NewScaler(t, m.cfg.Runner, ss.ID, c, m.rt, m.store, m.cap, log),
-		})
-		scalers = append(scalers, runs[len(runs)-1].scaler)
+	}
+	if m.cfg.AutoTargets.Enabled {
+		m.applyTargets(ctx, auto)
 	}
 
 	var wg sync.WaitGroup
-	for _, r := range runs {
-		wg.Go(func() { m.listen(ctx, r) })
-		wg.Go(func() { m.reconcileLoop(ctx, r) })
+	if m.cfg.AutoTargets.Enabled {
+		wg.Go(func() { m.removeExcluded(ctx) })
 	}
 	wg.Go(func() { m.refreshImage(ctx) })
-	wg.Go(func() { m.statsLoop(ctx, runs) })
-	wg.Go(func() { m.retryLeftoversLoop(ctx, scalers, regs) })
+	wg.Go(func() { m.statsLoop(ctx) })
+	wg.Go(func() { m.retryLeftoversLoop(ctx) })
+	if inst != nil {
+		wg.Go(func() { m.refreshAutoTargets(ctx, inst) })
+	}
 	wg.Wait()
 
+	m.stopTargets(ctx)
+	return nil
+}
+
+func (m *Manager) stopTargets(ctx context.Context) {
 	m.log.Info("shutting down: removing runners")
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	var swg sync.WaitGroup
-	for _, r := range runs {
-		swg.Go(func() { r.scaler.Shutdown(sctx) })
+	m.targets.stopAll(sctx)
+}
+
+// client returns the scaleset client of repository, made once.
+func (m *Manager) client(repository string) (*scaleset.Client, error) {
+	repo := strings.ToLower(repository)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.clients[repo]; ok {
+		return c, nil
 	}
-	swg.Wait()
-	return nil
+	c, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+		GitHubConfigURL: config.Target{Repository: repository}.GitHubConfigURL(),
+		GitHubAppAuth: scaleset.GitHubAppAuth{
+			ClientID:       m.cfg.GitHubApp.ClientID,
+			InstallationID: m.cfg.GitHubApp.InstallationID,
+			PrivateKey:     m.key,
+		},
+		SystemInfo: m.systemInfo(0),
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.clients[repo] = c
+	return c, nil
+}
+
+// dropClient forgets the client of repository once no target of it is served.
+func (m *Manager) dropClient(repository string) {
+	if m.targets.hasRepository(repository) {
+		return
+	}
+	m.mu.Lock()
+	delete(m.clients, strings.ToLower(repository))
+	m.mu.Unlock()
+}
+
+func (m *Manager) registrationClients() map[string]RegistrationClient {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]RegistrationClient, len(m.clients))
+	for k, c := range m.clients {
+		out[k] = c
+	}
+	return out
+}
+
+// prepare implements targetHooks.
+func (m *Manager) prepare(ctx context.Context, t config.Target) (*targetRun, error) {
+	c, err := m.client(t.Repository)
+	if err != nil {
+		return nil, fmt.Errorf("client: %w", err)
+	}
+	ss, err := ensureScaleSet(ctx, c, t)
+	if err != nil {
+		return nil, err
+	}
+	log := targetLogger(m.log, t, ss.ID)
+	log.Info("scale set ready", "labels", labelNames(ss.Labels))
+	return &targetRun{
+		t: t, client: c, scaleSet: ss, log: log,
+		scaler: NewScaler(t, m.cfg.Runner, ss.ID, c, m.rt, m.store, m.cap, log),
+	}, nil
+}
+
+// serve implements targetHooks.
+func (m *Manager) serve(ctx context.Context, r *targetRun) {
+	var wg sync.WaitGroup
+	wg.Go(func() { m.listen(ctx, r) })
+	wg.Go(func() { m.reconcileLoop(ctx, r) })
+	wg.Wait()
+}
+
+// retire implements targetHooks: it deletes the scale set of an auto target that is no longer wanted, if the App can
+// still reach the repository.
+func (m *Manager) retire(ctx context.Context, r *targetRun) {
+	defer m.dropClient(r.t.Repository)
+	if err := r.client.DeleteRunnerScaleSet(ctx, r.scaleSet.ID); err != nil {
+		r.log.Warn("cannot delete the scale set of a removed target; it is left on GitHub (pumi delete-scale-set deletes it)", "error", err)
+		return
+	}
+	r.log.Info("scale set deleted")
+}
+
+// applyTargets serves the targets of the configuration and auto.
+func (m *Manager) applyTargets(ctx context.Context, auto []config.Target) {
+	want := append(append([]config.Target{}, m.cfg.Targets...), auto...)
+	m.targets.apply(ctx, want)
+	if n := m.targets.minIdle(); n > m.cfg.MaxRunners {
+		m.log.Warn("the min_idle of the targets add up to more than max_runners; some targets get fewer idle runners", "min_idle", n, "max_runners", m.cfg.MaxRunners)
+	}
+}
+
+func (m *Manager) refreshAutoTargets(ctx context.Context, inst Installation) {
+	t := time.NewTicker(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
+	defer t.Stop()
+	log := m.log.With("phase", "auto_targets")
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		auto, err := autoTargets(ctx, m.cfg, inst, m.targets.has, log)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("list the auto targets; keeping the targets served", "error", err)
+			}
+			continue
+		}
+		m.applyTargets(ctx, auto)
+	}
+}
+
+// removeExcluded deletes the auto scale sets that an earlier run may have left in the repositories of
+// auto_targets.exclude. A repository the App cannot reach is skipped.
+func (m *Manager) removeExcluded(ctx context.Context) {
+	a := m.cfg.AutoTargets
+	for _, repo := range a.Exclude {
+		if ctx.Err() != nil {
+			return
+		}
+		if m.cfg.HasTarget(repo, a.ScaleSet) {
+			continue
+		}
+		log := m.log.With("repository", repo, "scale_set", a.ScaleSet, "phase", "exclude")
+		d, err := m.client(repo)
+		if err != nil {
+			log.Warn("client for an excluded repository", "error", err)
+			continue
+		}
+		ss, err := d.GetRunnerScaleSet(ctx, defaultRunnerGroupID, a.ScaleSet)
+		switch {
+		case err != nil:
+			log.Debug("cannot look for the scale set of an excluded repository", "error", err)
+		case ss == nil:
+		default:
+			if err := d.DeleteRunnerScaleSet(ctx, ss.ID); err != nil {
+				log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
+			} else {
+				log.Info("deleted the scale set of an excluded repository", "scale_set_id", ss.ID)
+			}
+		}
+		m.dropClient(repo)
+	}
 }
 
 func (m *Manager) systemInfo(scaleSetID int) scaleset.SystemInfo {
@@ -205,7 +350,7 @@ func (m *Manager) sweep(ctx context.Context, clients map[string]RegistrationClie
 	return nil
 }
 
-func (m *Manager) retryLeftoversLoop(ctx context.Context, scalers []*Scaler, clients map[string]RegistrationClient) {
+func (m *Manager) retryLeftoversLoop(ctx context.Context) {
 	t := time.NewTicker(leftoverInterval)
 	defer t.Stop()
 	log := m.log.With("phase", "retry")
@@ -215,7 +360,7 @@ func (m *Manager) retryLeftoversLoop(ctx context.Context, scalers []*Scaler, cli
 			return
 		case <-t.C:
 		}
-		retryLeftovers(ctx, m.store, scalers, clients, time.Now(), leftoverMinAge, log)
+		retryLeftovers(ctx, m.store, m.targets.scalers(), m.registrationClients(), time.Now(), leftoverMinAge, log)
 	}
 }
 
@@ -307,7 +452,7 @@ func (m *Manager) refreshImage(ctx context.Context) {
 	}
 }
 
-func (m *Manager) statsLoop(ctx context.Context, runs []*targetRun) {
+func (m *Manager) statsLoop(ctx context.Context) {
 	t := time.NewTicker(statsInterval)
 	defer t.Stop()
 	for {
@@ -316,7 +461,7 @@ func (m *Manager) statsLoop(ctx context.Context, runs []*targetRun) {
 			return
 		case <-t.C:
 		}
-		logStats(m.log, m.cap, runs)
+		logStats(m.log, m.cap, m.targets.list())
 	}
 }
 

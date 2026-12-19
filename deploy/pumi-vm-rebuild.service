@@ -1,0 +1,15 @@
+[Unit]
+Description=pumi: rebuild the Runner VM
+Documentation=https://github.com/yagihash/pumi
+Wants=network-online.target
+After=network-online.target incus.service incus.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/pumi/rebuild.sh
+# INSTANCE, VM_CPU, VM_MEMORY, VM_DISK, HOST_DNS, IMAGE: see the top of deploy/vm/rebuild.sh.
+EnvironmentFile=-/etc/pumi/vm-rebuild.env
+TimeoutStartSec=90min
+# On stop, the whole unit gets SIGTERM; the script then deletes the new VM or goes back to the old one.
+TimeoutStopSec=10min
+PrivateTmp=yes
