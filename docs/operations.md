@@ -1,0 +1,301 @@
+# Operations
+
+How to run pumi on its host day to day. The setup itself is in the [README](../README.md#setup). The commands assume the
+layout of the README and of [`deploy/`](../deploy):
+
+| what | where |
+|---|---|
+| binary | `/usr/local/bin/pumi` |
+| unit | `/etc/systemd/system/pumi.service` (the same as [`deploy/pumi.service`](../deploy/pumi.service)) |
+| configuration | `/etc/pumi/config.json` |
+| state | `/var/lib/pumi` (runner records in `/var/lib/pumi/runners/`) |
+| App key | `/etc/credstore.encrypted/pumi-github-app-key`, the credential `github-app-key`, sealed with the TPM2 (PCR 7) |
+| Runner VM | the Incus VM `pumi-runner` (`incus.instance`) |
+| VM rebuild | `/usr/local/lib/pumi/rebuild.sh`, `pumi-vm-rebuild.service` and `pumi-vm-rebuild.timer` |
+
+Commands with `sudo` run on the host; the others run on any machine with `gh` logged in.
+
+Restarting or stopping pumi cuts off the jobs that are running (pumi removes every runner container on start and on
+stop). Before one, see whether runners are busy:
+
+```sh
+journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
+```
+
+`busy` is the number of runners with a job.
+
+- [Updating pumi](#updating-pumi)
+- [Renewing the App key](#renewing-the-app-key)
+- [Adding and removing targets](#adding-and-removing-targets)
+- [Rebuilding the Runner VM](#rebuilding-the-runner-vm)
+- [Falling back to hosted runners](#falling-back-to-hosted-runners)
+- [Checks at a glance](#checks-at-a-glance)
+
+## Updating pumi
+
+Releases are immutable, and `.github/workflows/release.yml` attests the archives and the checksums with build provenance.
+Check both before the binary goes on the host.
+
+1. Download the archive and check it (on any machine):
+
+   ```sh
+   VER=0.2.0   # the version to install, without v
+   cd "$(mktemp -d)"
+   gh release download "v$VER" -R yagihash/pumi -p "pumi_${VER}_linux_amd64.tar.gz" -p "pumi_${VER}_checksums.txt"
+   # The Release itself is attested and has not been changed.
+   gh release verify "v$VER" -R yagihash/pumi
+   gh release verify-asset "v$VER" "pumi_${VER}_linux_amd64.tar.gz" -R yagihash/pumi
+   # The archive was built by release.yml of this repository, from the tag, on a hosted runner.
+   gh attestation verify "pumi_${VER}_linux_amd64.tar.gz" -R yagihash/pumi \
+     --signer-workflow yagihash/pumi/.github/workflows/release.yml \
+     --source-ref "refs/tags/v$VER" --deny-self-hosted-runners
+   sha256sum --ignore-missing -c "pumi_${VER}_checksums.txt"   # on macOS: shasum -a 256 --ignore-missing -c
+   scp "pumi_${VER}_linux_amd64.tar.gz" tuna:/tmp/
+   ```
+
+   Do not go on if any of them fails. Read the [CHANGELOG](../CHANGELOG.md) for changes to the configuration or the unit.
+
+2. On the host, unpack it and check the configuration with the new binary:
+
+   ```sh
+   VER=0.2.0
+   cd "$(mktemp -d)"
+   tar xzf "/tmp/pumi_${VER}_linux_amd64.tar.gz"
+   "./pumi_${VER}_linux_amd64/pumi" -version
+   sudo "./pumi_${VER}_linux_amd64/pumi" -config /etc/pumi/config.json -check
+   diff "./pumi_${VER}_linux_amd64/pumi.service" /etc/systemd/system/pumi.service
+   ```
+
+   If the unit differs, install it too, keeping the old one:
+
+   ```sh
+   sudo cp -p /etc/systemd/system/pumi.service /etc/systemd/pumi.service.prev
+   sudo install -m 0644 "./pumi_${VER}_linux_amd64/pumi.service" /etc/systemd/system/pumi.service
+   sudo systemctl daemon-reload
+   ```
+
+3. Swap the binary and restart (this cuts off running jobs; see above):
+
+   ```sh
+   sudo cp -p /usr/local/bin/pumi /usr/local/bin/pumi.prev
+   sudo install -m 0755 -o root -g root "./pumi_${VER}_linux_amd64/pumi" /usr/local/bin/pumi
+   sudo systemctl restart pumi
+   journalctl -u pumi -o cat -n 50
+   ```
+
+   `pumi starting` shows the new `version`, and each target logs `scale set ready` and `listening for jobs`.
+
+4. If it does not work, go back (the unit too, if step 2 replaced it):
+
+   ```sh
+   sudo install -m 0755 /usr/local/bin/pumi.prev /usr/local/bin/pumi
+   sudo install -m 0644 /etc/systemd/pumi.service.prev /etc/systemd/system/pumi.service && sudo systemctl daemon-reload
+   sudo systemctl restart pumi
+   ```
+
+   Delete `/tmp/pumi_*.tar.gz`, `/usr/local/bin/pumi.prev` and `/etc/systemd/pumi.service.prev` once the new version has
+   run for a while.
+
+The release archives hold the binary, `pumi.service` and `config.example.json` only. The VM scripts
+(`deploy/vm/`, `deploy/pumi-vm-rebuild.*`) come from a checkout of the same tag; see
+[Rebuilding the Runner VM](#rebuilding-the-runner-vm).
+
+## Renewing the App key
+
+The App key exists only as the sealed credential: there is no copy in plain text anywhere, and none is kept. If the
+credential is lost or cannot be decrypted, make a new key. Do this also to rotate the key.
+
+The credential is bound to PCR 7 (the Secure Boot state). An update of the firmware or of the dbx (the revocation list,
+for example by `fwupd` or a package update) changes PCR 7, and then the credential cannot be decrypted and pumi does not
+start. Plan such updates together with a renewal of the key.
+
+### When pumi does not start: is it PCR 7?
+
+```sh
+systemctl status pumi
+journalctl -u pumi -b -n 50
+```
+
+A credential that cannot be decrypted makes systemd fail before pumi runs: the status shows
+`(code=exited, status=243/CREDENTIALS)`, and the journal has `pumi.service: Failed to set up credentials: ...` from
+systemd (not a JSON line from pumi), with a TPM2 error after it (the wording depends on the systemd version). systemd
+keeps restarting it every 15 s (`Restart=on-failure`). To be sure, decrypt it by hand:
+
+```sh
+sudo systemd-creds decrypt --name=github-app-key /etc/credstore.encrypted/pumi-github-app-key - >/dev/null && echo OK
+sudo systemd-analyze pcrs 7
+mokutil --sb-state
+```
+
+If the decryption fails, the credential cannot be recovered: renew the key as below. A JSON line from pumi with an error
+about the key or a `401` from GitHub, while the decryption works, means the key itself is wrong (for example, deleted
+from the App): renew it too.
+
+### Renewing
+
+1. In the App's settings (GitHub → Settings → Developer settings → GitHub Apps → the App → Edit → General → Private keys),
+   "Generate a private key". The browser downloads a PEM. Note the SHA256 fingerprint GitHub shows next to the new key.
+2. Check the fingerprint of the PEM on the machine it was downloaded to; it must be the one GitHub shows:
+
+   ```sh
+   openssl rsa -in ~/Downloads/<app>.<date>.private-key.pem -pubout -outform DER | openssl sha256 -binary | openssl base64
+   ```
+
+3. Copy it to the host's `/dev/shm` (memory, not disk), then delete it on that machine (and empty the trash):
+
+   ```sh
+   ssh tuna 'umask 077 && cat > /dev/shm/pumi-app-key.pem' < ~/Downloads/<app>.<date>.private-key.pem
+   rm ~/Downloads/<app>.<date>.private-key.pem
+   ```
+
+4. On the host, seal it beside the current credential, check that it decrypts to the same key, and delete the PEM:
+
+   ```sh
+   sudo systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 --name=github-app-key \
+     /dev/shm/pumi-app-key.pem /etc/credstore.encrypted/pumi-github-app-key.new
+   sudo systemd-creds decrypt --name=github-app-key /etc/credstore.encrypted/pumi-github-app-key.new - |
+     openssl rsa -pubout -outform DER | openssl sha256 -binary | openssl base64
+   rm /dev/shm/pumi-app-key.pem
+   ```
+
+   The fingerprint must be the one of step 2. `--name` must be `github-app-key`, the name in `LoadCredentialEncrypted=`
+   of the unit; a credential sealed with another name does not decrypt under it.
+
+5. Put it in place and restart pumi (this cuts off running jobs):
+
+   ```sh
+   sudo mv /etc/credstore.encrypted/pumi-github-app-key.new /etc/credstore.encrypted/pumi-github-app-key
+   sudo systemctl restart pumi
+   journalctl -u pumi -o cat -n 50
+   ```
+
+   Each target logs `scale set ready` and `listening for jobs`.
+
+6. In the App's settings, delete the old key (the one whose fingerprint is not that of step 2). Do not write the
+   fingerprints down in this repository.
+
+## Adding and removing targets
+
+The App (Administration: read and write, Metadata: read) must be installed on a repository for pumi to serve it:
+GitHub → Settings → Applications → Installed GitHub Apps → the App → Configure → Repository access. For a public repository, set its approval
+policy first: Settings → Actions → General → "Require approval for all external contributors".
+
+### With `auto_targets`
+
+- To add a repository: add it to the App's installation. pumi serves `auto_targets.scale_set` in it within
+  `auto_targets.refresh_minutes`, without a restart; the journal logs `scale set ready` and `listening for jobs` with its
+  `repository`.
+- To remove one: add it to `auto_targets.exclude`, check and restart (below); on start pumi deletes its scale set
+  (`deleted the scale set of an excluded repository`). Then remove it from the installation, if it should be gone for
+  good. Removing it from the installation first also stops serving it, but the App then cannot reach it, and the scale
+  set is left on GitHub (`cannot delete the scale set of a removed target ...`). To delete it then, add the repository
+  to `exclude`, restart pumi, add the repository back to the installation, and restart pumi again (or run
+  `pumi delete-scale-set` as below), then remove it from the installation.
+
+### With `targets`
+
+Edit the configuration, check it, and restart pumi (this cuts off running jobs):
+
+```sh
+sudo cp -p /etc/pumi/config.json /etc/pumi/config.json.prev
+sudoedit /etc/pumi/config.json
+sudo /usr/local/bin/pumi -config /etc/pumi/config.json -check && sudo systemctl restart pumi
+journalctl -u pumi -o cat -n 50
+```
+
+A target is `{"repository": "owner/name", "scale_set": "...", "min_idle": 0, "max_runners": 2}`; see the
+[README](../README.md#configuration). If `-check` fails, pumi is not restarted: fix the file, or put `config.json.prev` back.
+
+pumi does not delete the scale set of a target taken out of `targets`. After the restart, delete it with
+`pumi delete-scale-set`, which reads the key through systemd as the service does:
+
+```sh
+sudo systemd-run --pipe --wait --collect -p User=pumi -p Group=pumi \
+  -p LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key \
+  /usr/local/bin/pumi delete-scale-set -config /etc/pumi/config.json -repository owner/name -scale-set tuna-test
+```
+
+It refuses a scale set that is still a target (restart pumi first), one that a listener holds, and one with registered
+runners unless `-force` is given. Remove the repository from the App's installation afterwards, if pumi should not reach
+it any more.
+
+## Rebuilding the Runner VM
+
+`pumi-vm-rebuild.timer` rebuilds the VM early on Sundays; how it works is in the
+[README](../README.md#rebuilding-the-runner-vm). To install or update the scripts, from a checkout of the tag that is
+installed (`pumi -version`):
+
+```sh
+git clone https://github.com/yagihash/pumi.git && cd pumi && git checkout v<version>
+sudo install -D -m 0755 deploy/vm/rebuild.sh /usr/local/lib/pumi/rebuild.sh
+sudo install -D -m 0644 deploy/vm/provision.sh /usr/local/lib/pumi/provision.sh
+sudo install -m 0644 deploy/pumi-vm-rebuild.service deploy/pumi-vm-rebuild.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pumi-vm-rebuild.timer
+```
+
+To rebuild now (it stops pumi while it swaps the VMs, which cuts off running jobs, and returns when done):
+
+```sh
+sudo systemctl start pumi-vm-rebuild.service
+journalctl -u pumi-vm-rebuild -n 100
+systemctl list-timers pumi-vm-rebuild.timer
+```
+
+The last line of a rebuild that went well is `rebuild.sh: done: pumi-runner has been rebuilt`. Then check the VM and
+the containers' network (from the checkout; the check pulls `docker.io/library/python:3.13-alpine` into the VM):
+
+```sh
+sudo incus list pumi-runner
+sudo incus exec pumi-runner -- sh < deploy/vm/check-isolation.sh
+```
+
+If it failed:
+
+- While building (`building pumi-runner-next failed`): nothing has changed. Read the journal, fix the cause (for example
+  `/etc/pumi/vm-rebuild.env`), and run it again.
+- While switching (`switching to the new VM failed; going back to the old one`): the old VM is back as `pumi-runner` and
+  pumi was started again. Check with `sudo incus list` and `systemctl status pumi`.
+- `pumi-runner-old exists, left by an earlier rebuild`: a rebuild was killed while it switched the VMs. See which VM works
+  (`sudo incus list`, `sudo incus exec <vm> -- podman info`), make that one `pumi-runner`, delete the other
+  (`sudo incus delete --force pumi-runner-old`), and start pumi.
+- `pumi-runner has been rebuilt and pumi started, but pumi-runner-old could not be deleted`: delete it,
+  `sudo incus delete --force pumi-runner-old`.
+
+## Falling back to hosted runners
+
+If the host or pumi is down, jobs on pumi's scale sets wait in the queue (up to 24 hours) instead of failing. Workflows
+choose the runner of a job by a repository variable, `runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}`: with
+`GATE_RUNNER` set (for example to `pumi-small`), the job runs on pumi; without it, on a hosted runner. To fall back,
+delete the variable in each repository that uses it:
+
+```sh
+gh variable list -R yagihash/rivus
+gh variable delete GATE_RUNNER -R yagihash/rivus
+gh variable delete GATE_RUNNER -R yagihash/rivus-bench
+```
+
+`runs-on` is read when a job is queued, so the jobs already waiting for pumi stay there. Cancel those runs and run them
+again (`gh run list -R <repo> --status queued` and `--status in_progress`, `gh run cancel <id> -R <repo>`,
+`gh run rerun <id> -R <repo>`); check that
+the new jobs run on a hosted runner. A workflow that names a pumi scale set in `runs-on` directly cannot fall back this way:
+change the workflow.
+
+When pumi works again (`listening for jobs` for each target), set the variable back:
+`gh variable set GATE_RUNNER -R <repo> --body pumi-small`.
+
+## Checks at a glance
+
+| what | how |
+|---|---|
+| Is pumi running? Why did it stop? | `systemctl status pumi` |
+| What did it do? | `journalctl -u pumi -o cat -f` (JSON lines: `scale set ready`, `listening for jobs`, `runner started`, `stats`, errors) |
+| Load and waits, every minute | `journalctl -u pumi -o cat --since -10min \| grep '"msg":"stats'` (see [Measuring](../README.md#measuring)) |
+| Does the key decrypt? | `sudo systemd-creds decrypt --name=github-app-key /etc/credstore.encrypted/pumi-github-app-key - >/dev/null && echo OK` |
+| Is the configuration valid? | `sudo /usr/local/bin/pumi -config /etc/pumi/config.json -check` |
+| Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `pumi-<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
+| Is the VM up? | `sudo incus list pumi-runner` |
+| Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
+| The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
+| GitHub's view | the repository's Settings → Actions → Runners: the scale sets and their runners, and the jobs waiting for them |
+| How long jobs waited | `scripts/job-times.sh -R owner/name -l pumi-small -l ubuntu-latest -s 2026-12-01` |

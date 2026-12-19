@@ -104,6 +104,9 @@ to more than `max_runners` (the shared cap still holds; some targets then get fe
    `pumi -config /etc/pumi/config.json -check` validates the configuration.
 5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
+Updates, renewing the App key, adding and removing targets, rebuilding the Runner VM, falling back to hosted runners, and
+the checks are in [`docs/operations.md`](docs/operations.md).
+
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
 directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
 again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
