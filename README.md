@@ -5,7 +5,8 @@ pumi herds ephemeral GitHub Actions runners on a self-hosted machine.
 It runs [runner scale sets](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners-with-actions-runner-controller/about-actions-runner-controller)
 with the [actions/scaleset](https://github.com/actions/scaleset) client. Its runners are podman containers inside one Incus VM,
 each used for one job and then removed. One process serves several repositories (one scale set each), with a cap of its own per
-repository and one cap for all of them.
+repository and one cap for all of them. It can serve every repository the GitHub App is installed on, without a change of
+its configuration (`auto_targets`).
 
 ```
 GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
@@ -48,12 +49,38 @@ jobs:
 | `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. |
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
+| `auto_targets` | A target for every repository the App is installed on (see below): `enabled`, `scale_set` (default `pumi-small`), `labels`, `min_idle` (default 0), `max_runners`, `exclude` (owner/name), `refresh_minutes` (default 10). |
 
 A target is the pair of `repository` and `scale_set`. Targets of different repositories may use the same `scale_set`, so
 workflows of several repositories can all say `runs-on: tuna-gate`; within one repository (compared without regard to case),
 each `scale_set` must be different. pumi tells targets apart by an ID, the first 8 hex digits of
 `sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `pumi-<scale_set>-<ID>-<random>`, and the
 containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repository`.
+
+### Auto targets
+
+With `auto_targets.enabled`, pumi lists the repositories the App is installed on (`GET /installation/repositories`) on
+start and every `refresh_minutes`, and serves the scale set `auto_targets.scale_set` in each of them with the settings of
+`auto_targets`, without a restart:
+
+- A repository added to the installation gets the scale set and a listener at the next refresh.
+- A repository that is no longer a target (removed from the installation, archived, or a public repository whose approval
+  policy was loosened) loses its listener and its runners (a running job is cut off), and pumi deletes its scale set if
+  the App can still reach it; if it cannot, pumi logs it and the scale set is left on GitHub.
+- Forks, archived and disabled repositories, and those in `exclude`, are not targets. On start, pumi deletes the
+  `auto_targets.scale_set` of the repositories in `exclude` if they have one.
+- A repository with a target of the same `scale_set` in `targets` is served with the settings of `targets` instead.
+- A **public** repository is a target only while its approval policy for workflows from pull requests of forks is
+  `all_external_contributors` (Settings → Actions → General → "Require approval for all external contributors"); pumi
+  reads it (`GET /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval`, Administration: read) at every
+  refresh and logs a warning for the repositories it skips. If the policy cannot be read, a repository already served is
+  kept and a new one is not added. Private repositories are not checked.
+- If the listing fails, the targets served are kept until the next refresh.
+
+The App needs no permission other than the ones above; pumi asks for a token limited to Administration: read and Metadata:
+read for the listing and the policies. `min_idle` of `auto_targets` applies to every auto target; the configuration
+checks that one of them fits in `max_runners` next to `targets`, and pumi warns when the min_idle of all targets served add up
+to more than `max_runners` (the shared cap still holds; some targets then get fewer idle runners).
 
 ## Setup
 
