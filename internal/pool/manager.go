@@ -28,10 +28,21 @@ const (
 	maxBackoff        = 5 * time.Minute
 )
 
+type managerRuntime interface {
+	Runtime
+	RemoveAll(ctx context.Context) ([]string, error)
+	Pull(ctx context.Context, image string) error
+}
+
+type managerStore interface {
+	Store
+	List() ([]state.Runner, error)
+}
+
 type Manager struct {
 	cfg     *config.Config
-	rt      *podman.Runtime
-	store   *state.Store
+	rt      managerRuntime
+	store   managerStore
 	cap     *Capacity
 	log     *slog.Logger
 	version string
@@ -69,7 +80,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 
 	clients := map[string]*scaleset.Client{}
-	regClients := map[string]RegistrationClient{}
+	regs := map[string]RegistrationClient{}
 	for _, t := range m.cfg.Targets {
 		repo := strings.ToLower(t.Repository)
 		if _, ok := clients[repo]; ok {
@@ -88,7 +99,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			return fmt.Errorf("client for %s: %w", t.Repository, err)
 		}
 		clients[repo] = c
-		regClients[repo] = c
+		regs[repo] = c
 	}
 
 	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
@@ -96,7 +107,9 @@ func (m *Manager) Run(ctx context.Context) error {
 		return fmt.Errorf("pull runner image: %w", err)
 	}
 
-	m.sweep(ctx, regClients)
+	if err := m.sweep(ctx, regs); err != nil {
+		return err
+	}
 
 	runs := make([]*targetRun, 0, len(m.cfg.Targets))
 	scalers := make([]*Scaler, 0, len(m.cfg.Targets))
@@ -106,7 +119,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
 		}
-		log := m.log.With("repository", t.Repository, "scale_set", t.ScaleSet, "scale_set_id", ss.ID)
+		log := targetLogger(m.log, t, ss.ID)
 		log.Info("scale set ready", "labels", labelNames(ss.Labels))
 		runs = append(runs, &targetRun{
 			t: t, client: c, scaleSet: ss, log: log,
@@ -121,7 +134,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		wg.Go(func() { m.reconcileLoop(ctx, r) })
 	}
 	wg.Go(func() { m.refreshImage(ctx) })
-	wg.Go(func() { m.retryLeftoversLoop(ctx, scalers, regClients) })
+	wg.Go(func() { m.retryLeftoversLoop(ctx, scalers, regs) })
 	wg.Wait()
 
 	m.log.Info("shutting down: removing runners")
@@ -178,14 +191,16 @@ func ensureScaleSet(ctx context.Context, c *scaleset.Client, t config.Target) (*
 	return ss, nil
 }
 
-func (m *Manager) sweep(ctx context.Context, clients map[string]RegistrationClient) {
+func (m *Manager) sweep(ctx context.Context, clients map[string]RegistrationClient) error {
 	names, err := m.rt.RemoveAll(ctx)
 	if err != nil {
-		m.log.Warn("sweep: remove containers", "error", err)
-	} else if len(names) > 0 {
+		return fmt.Errorf("sweep: remove containers left behind: %w", err)
+	}
+	if len(names) > 0 {
 		m.log.Info("sweep: removed containers", "names", names)
 	}
 	retryLeftovers(ctx, m.store, nil, clients, time.Now(), 0, m.log.With("phase", "sweep"))
+	return nil
 }
 
 func (m *Manager) retryLeftoversLoop(ctx context.Context, scalers []*Scaler, clients map[string]RegistrationClient) {
@@ -288,4 +303,11 @@ func (m *Manager) refreshImage(ctx context.Context) {
 		}
 		m.log.Info("runner image refreshed", "image", m.cfg.Runner.Image)
 	}
+}
+
+// targetLogger adds the attributes that identify a target to every record.
+// Records written with the returned logger must not repeat these keys:
+// slog does not merge them, so a JSON line would hold the same key twice.
+func targetLogger(base *slog.Logger, t config.Target, scaleSetID int) *slog.Logger {
+	return base.With("repository", t.Repository, "scale_set", t.ScaleSet, "scale_set_id", scaleSetID)
 }

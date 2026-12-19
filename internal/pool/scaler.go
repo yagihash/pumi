@@ -31,7 +31,7 @@ type JobAcquirer interface {
 type Runtime interface {
 	Start(ctx context.Context, s podman.Spec) error
 	Remove(ctx context.Context, names ...string) error
-	List(ctx context.Context, scaleSet string) ([]string, error)
+	List(ctx context.Context, target string) ([]string, error)
 }
 
 type Store interface {
@@ -112,7 +112,7 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		if r, ok := s.runners[j.RunnerName]; ok {
 			r.busy = true
 		}
-		s.log.Info("job started", "runner", j.RunnerName, "repository", j.RepositoryName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
+		s.log.Info("job started", "runner", j.RunnerName, "workflow_ref", j.JobWorkflowRef, "job", j.JobDisplayName, "run_id", j.WorkflowRunID, "event", j.EventName)
 	}
 	if len(msg.JobCompletedMessages) > 0 {
 		cctx, cancel := cleanupContext(ctx)
@@ -194,7 +194,7 @@ func randomSuffix() string {
 }
 
 func (s *Scaler) startLocked(ctx context.Context) error {
-	name := "pumi-" + s.target.ScaleSet + "-" + randomSuffix()
+	name := "pumi-" + s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
 	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
@@ -210,7 +210,7 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 		return fmt.Errorf("record runner: %w", err)
 	}
 	spec := podman.Spec{
-		Name: name, ScaleSet: s.target.ScaleSet, Image: s.runner.Image,
+		Name: name, Target: s.target.ID(), ScaleSet: s.target.ScaleSet, Repository: s.target.Repository, Image: s.runner.Image,
 		Memory: s.runner.Memory, CPUs: s.runner.CPUs, PidsLimit: s.runner.PidsLimit, Extra: s.runner.ExtraPodmanArgs,
 		JITConfig: jit.EncodedJITConfig,
 	}
@@ -267,7 +267,7 @@ func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) 
 }
 
 func (s *Scaler) Reconcile(ctx context.Context) {
-	names, err := s.rt.List(ctx, s.target.ScaleSet)
+	names, err := s.rt.List(ctx, s.target.ID())
 	if err != nil {
 		s.log.Warn("list containers", "error", err)
 	} else {

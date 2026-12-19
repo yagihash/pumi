@@ -49,6 +49,12 @@ jobs:
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
 
+A target is the pair of `repository` and `scale_set`. Targets of different repositories may use the same `scale_set`, so
+workflows of several repositories can all say `runs-on: tuna-gate`; within one repository (compared without regard to case),
+each `scale_set` must be different. pumi tells targets apart by an ID, the first 8 hex digits of
+`sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `pumi-<scale_set>-<ID>-<random>`, and the
+containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repository`.
+
 ## Setup
 
 1. The Runner VM, prepared with [`deploy/vm/provision.sh`](deploy/vm/provision.sh) (it can be run again):
@@ -69,8 +75,25 @@ jobs:
 5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
-directory). A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
+directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
+again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
 minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
+
+## Deleting a scale set
+
+pumi does not delete scale sets when it stops (jobs that come during a restart wait for it), so a target removed from the
+configuration leaves its scale set on GitHub. `pumi delete-scale-set` deletes one. It reads the App and the key as the service
+does, so run it once under systemd with the credential:
+
+```sh
+sudo systemd-run --pipe --wait --collect -p User=pumi -p Group=pumi \
+  -p LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key \
+  /usr/local/bin/pumi delete-scale-set -config /etc/pumi/config.json -repository yagihash/rivus -scale-set tuna-test
+```
+
+- The repository need not be a target. A scale set that is a target is refused: remove the target and restart pumi first.
+- A scale set that a listener holds (a message session) is refused.
+- A scale set with registered runners, or whose number of runners cannot be read, is refused without `-force`.
 
 ## Build
 

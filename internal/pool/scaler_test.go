@@ -48,8 +48,15 @@ func (f *fakeClient) RemoveRunner(_ context.Context, id int64) error {
 type fakeRuntime struct {
 	mu          sync.Mutex
 	containers  map[string]bool
+	targets     map[string]string
 	failStart   bool
+	failList    bool
 	removeCalls int
+	pulled      []string
+}
+
+func newFakeRuntime() *fakeRuntime {
+	return &fakeRuntime{containers: map[string]bool{}, targets: map[string]string{}}
 }
 
 func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
@@ -59,6 +66,7 @@ func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
 		return errors.New("boom")
 	}
 	f.containers[s.Name] = true
+	f.targets[s.Name] = s.Target
 	return nil
 }
 
@@ -72,16 +80,34 @@ func (f *fakeRuntime) Remove(_ context.Context, names ...string) error {
 	return nil
 }
 
-func (f *fakeRuntime) List(_ context.Context, scaleSet string) ([]string, error) {
+func (f *fakeRuntime) List(_ context.Context, target string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failList {
+		return nil, errors.New("boom")
+	}
 	var out []string
 	for n := range f.containers {
-		if strings.HasPrefix(n, "pumi-"+scaleSet+"-") {
+		if target == "" || f.targets[n] == target {
 			out = append(out, n)
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeRuntime) RemoveAll(ctx context.Context) ([]string, error) {
+	names, err := f.List(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	return names, f.Remove(ctx, names...)
+}
+
+func (f *fakeRuntime) Pull(_ context.Context, image string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulled = append(f.pulled, image)
+	return nil
 }
 
 type fakeStore struct {
@@ -96,6 +122,13 @@ func (f *fakeStore) Put(r state.Runner) error {
 	return nil
 }
 
+func (f *fakeStore) Delete(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.recs, name)
+	return nil
+}
+
 func (f *fakeStore) List() ([]state.Runner, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -104,13 +137,6 @@ func (f *fakeStore) List() ([]state.Runner, error) {
 		out = append(out, r)
 	}
 	return out, nil
-}
-
-func (f *fakeStore) Delete(name string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.recs, name)
-	return nil
 }
 
 type fakeAcquirer struct{ ids []int64 }
@@ -122,14 +148,21 @@ func (f *fakeAcquirer) AcquireJobs(_ context.Context, ids []int64) ([]int64, err
 
 func newTestScaler(t *testing.T, target config.Target, capacity *Capacity) (*Scaler, *fakeClient, *fakeRuntime, *fakeStore) {
 	t.Helper()
-	c := &fakeClient{}
-	rt := &fakeRuntime{containers: map[string]bool{}}
+	rt := newFakeRuntime()
 	st := &fakeStore{recs: map[string]state.Runner{}}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := NewScaler(target, config.Runner{Image: "img", PidsLimit: 10}, 7, c, rt, st, capacity, log)
-	s.SetAcquirer(&fakeAcquirer{})
+	s, c := newSharedScaler(t, target, capacity, rt, st)
 	return s, c, rt, st
 }
+
+func newSharedScaler(t *testing.T, target config.Target, capacity *Capacity, rt *fakeRuntime, st *fakeStore) (*Scaler, *fakeClient) {
+	t.Helper()
+	c := &fakeClient{}
+	s := NewScaler(target, config.Runner{Image: "img", PidsLimit: 10}, 7, c, rt, st, capacity, discardLog())
+	s.SetAcquirer(&fakeAcquirer{})
+	return s, c
+}
+
+func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func stats(assigned int) *scaleset.RunnerScaleSetMessage {
 	return &scaleset.RunnerScaleSetMessage{Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: assigned}}
@@ -262,6 +295,7 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	}
 	delete(rt.containers, name)
 	rt.containers["pumi-a-stray"] = true
+	rt.targets["pumi-a-stray"] = s.target.ID()
 
 	s.Reconcile(ctx)
 	if _, ok := st.recs[name]; !ok {
@@ -369,5 +403,108 @@ func TestScaleDownKeepsRunnerThatGotAJob(t *testing.T) {
 	}
 	if idle, busy := s.Counts(); idle != 0 || busy != 1 || len(rt.containers) != 1 {
 		t.Fatalf("idle=%d busy=%d containers=%d, want the runner kept as busy", idle, busy, len(rt.containers))
+	}
+}
+
+func TestSameScaleSetInTwoRepositories(t *testing.T) {
+	capacity := NewCapacity(10)
+	rt := newFakeRuntime()
+	st := &fakeStore{recs: map[string]state.Runner{}}
+	ta := config.Target{Repository: "o/a", ScaleSet: "gate", MinIdle: 1, MaxRunners: 1}
+	tb := config.Target{Repository: "o/b", ScaleSet: "gate", MinIdle: 1, MaxRunners: 1}
+	a, _ := newSharedScaler(t, ta, capacity, rt, st)
+	b, cB := newSharedScaler(t, tb, capacity, rt, st)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	b.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	if err := a.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rt.containers) != 2 || len(st.recs) != 2 {
+		t.Fatalf("containers=%v records=%d", rt.containers, len(st.recs))
+	}
+	var nameA, nameB string
+	for n, id := range rt.targets {
+		switch id {
+		case ta.ID():
+			nameA = n
+		case tb.ID():
+			nameB = n
+		}
+	}
+	if nameA == "" || nameB == "" {
+		t.Fatalf("containers not labelled with their target: %v", rt.targets)
+	}
+	for _, n := range []string{nameA, nameB} {
+		if len(n) > 64 || !strings.HasPrefix(n, "pumi-gate-") {
+			t.Errorf("runner name %q", n)
+		}
+	}
+	if !strings.Contains(nameA, "-"+ta.ID()+"-") || !strings.Contains(nameB, "-"+tb.ID()+"-") {
+		t.Fatalf("names %q, %q lack the target ID", nameA, nameB)
+	}
+	if st.recs[nameA].Repository != "o/a" || st.recs[nameB].Repository != "o/b" {
+		t.Fatalf("records = %v", st.recs)
+	}
+
+	now = now.Add(vanishGrace + time.Second)
+	a.Reconcile(ctx)
+	b.Reconcile(ctx)
+	if !rt.containers[nameA] || !rt.containers[nameB] {
+		t.Fatalf("reconcile removed the other target's container: %v", rt.containers)
+	}
+	if len(st.recs) != 2 {
+		t.Fatalf("reconcile removed a record: %v", st.recs)
+	}
+
+	delete(rt.containers, nameA)
+	a.Reconcile(ctx)
+	if !rt.containers[nameB] || st.recs[nameB].Name == "" || len(cB.removed) != 0 {
+		t.Fatalf("a's reconcile touched b's runner: containers=%v records=%v removed=%v", rt.containers, st.recs, cB.removed)
+	}
+	if idleB, _ := b.Counts(); idleB != 1 {
+		t.Fatalf("b has %d runners", idleB)
+	}
+
+	a.Shutdown(ctx)
+	if !rt.containers[nameB] || st.recs[nameB].Name == "" {
+		t.Fatalf("a's shutdown touched b's runner: containers=%v records=%v", rt.containers, st.recs)
+	}
+}
+
+func TestSweepRemovesRunnersOfTheOldNaming(t *testing.T) {
+	rt := newFakeRuntime()
+	st := &fakeStore{recs: map[string]state.Runner{}}
+	rt.containers["pumi-gate-0a1b2c3d"] = true
+	rt.containers["pumi-gate-1234abcd-0a1b2c3d"] = true
+	rt.targets["pumi-gate-1234abcd-0a1b2c3d"] = "1234abcd"
+	st.recs["pumi-gate-0a1b2c3d"] = state.Runner{Name: "pumi-gate-0a1b2c3d", Repository: "O/A", ScaleSet: "gate", RunnerID: 3}
+	st.recs["pumi-gate-1234abcd-0a1b2c3d"] = state.Runner{Name: "pumi-gate-1234abcd-0a1b2c3d", Repository: "o/b", ScaleSet: "gate", RunnerID: 4}
+	ca, cb := &fakeClient{}, &fakeClient{}
+	m := &Manager{rt: rt, store: st, log: discardLog()}
+
+	if err := m.sweep(context.Background(), map[string]RegistrationClient{"o/a": ca, "o/b": cb}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(rt.containers) != 0 || len(st.recs) != 0 {
+		t.Fatalf("left behind: containers=%v records=%v", rt.containers, st.recs)
+	}
+	if len(ca.removed) != 1 || ca.removed[0] != 3 || len(cb.removed) != 1 || cb.removed[0] != 4 {
+		t.Fatalf("registrations removed: a=%v b=%v", ca.removed, cb.removed)
+	}
+}
+
+func TestSweepFailsWhenContainersCannotBeRemoved(t *testing.T) {
+	rt := newFakeRuntime()
+	rt.failList = true
+	m := &Manager{rt: rt, store: &fakeStore{recs: map[string]state.Runner{}}, log: discardLog()}
+	if err := m.sweep(context.Background(), nil); err == nil {
+		t.Fatal("sweep succeeded although the containers left behind could not be listed")
 	}
 }

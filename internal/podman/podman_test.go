@@ -32,7 +32,7 @@ func TestStartPassesJITConfigOnStdinOnly(t *testing.T) {
 	r, calls := fake("")
 	secret := "c2VjcmV0LWppdC1jb25maWc="
 	err := r.Start(context.Background(), Spec{
-		Name: "pumi-x-1", ScaleSet: "x", Image: "img:1", Memory: "2g", CPUs: "1", PidsLimit: 100,
+		Name: "pumi-x-1", Target: "0123abcd", ScaleSet: "x", Repository: "o/r", Image: "img:1", Memory: "2g", CPUs: "1", PidsLimit: 100,
 		Extra: []string{"--read-only"}, JITConfig: secret,
 	})
 	if err != nil {
@@ -54,7 +54,7 @@ func TestStartPassesJITConfigOnStdinOnly(t *testing.T) {
 	if run[0] != "run" || run[len(run)-2] != "img:1" || run[len(run)-1] != "/home/runner/run.sh" {
 		t.Fatalf("run args = %q", run)
 	}
-	for _, want := range []string{"--env " + jitEnv, "--name pumi-x-1", "--label pumi.scale_set=x", "--userns=auto", "--cap-drop=all", "--memory 2g", "--cpus 1", "--pids-limit 100", "--read-only", "--pull=never"} {
+	for _, want := range []string{"--env " + jitEnv, "--name pumi-x-1", "--label pumi.managed=true", "--label pumi.target=0123abcd", "--label pumi.scale_set=x", "--label pumi.repository=o/r", "--userns=auto", "--cap-drop=all", "--memory 2g", "--cpus 1", "--pids-limit 100", "--read-only", "--pull=never"} {
 		if !strings.Contains(strings.Join(run, " "), want) {
 			t.Errorf("run args lack %q: %q", want, run)
 		}
@@ -75,7 +75,7 @@ func TestStartRejectsBadJITConfig(t *testing.T) {
 
 func TestList(t *testing.T) {
 	r, calls := fake("pumi-a-1\n\npumi-a-2\n")
-	names, err := r.List(context.Background(), "a")
+	names, err := r.List(context.Background(), "0123abcd")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +83,27 @@ func TestList(t *testing.T) {
 		t.Fatalf("names = %q", names)
 	}
 	args := strings.Join((*calls)[0].args, " ")
-	if !strings.Contains(args, "--filter label=pumi.managed=true --filter label=pumi.scale_set=a") {
+	if !strings.Contains(args, "--filter label=pumi.managed=true --filter label=pumi.target=0123abcd") {
 		t.Fatalf("args = %q", args)
+	}
+}
+
+func TestRemoveAllListsEveryManagedContainer(t *testing.T) {
+	r, calls := fake("pumi-a-1\npumi-a-0123abcd-2\n")
+	names, err := r.RemoveAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(names, []string{"pumi-a-1", "pumi-a-0123abcd-2"}) {
+		t.Fatalf("names = %q", names)
+	}
+	list := strings.Join((*calls)[0].args, " ")
+	if strings.Contains(list, LabelTarget) || strings.Contains(list, LabelScaleSet) || !strings.Contains(list, "--filter label=pumi.managed=true") {
+		t.Fatalf("list args = %q, want every container with pumi.managed=true", list)
+	}
+	rm := (*calls)[1].args
+	if !slices.Contains(rm, "rm") || !slices.Contains(rm, "pumi-a-1") || !slices.Contains(rm, "pumi-a-0123abcd-2") {
+		t.Fatalf("rm args = %q", rm)
 	}
 }
 

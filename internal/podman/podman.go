@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	LabelManaged  = "pumi.managed"
-	LabelScaleSet = "pumi.scale_set"
+	LabelManaged    = "pumi.managed"
+	LabelTarget     = "pumi.target"
+	LabelScaleSet   = "pumi.scale_set"
+	LabelRepository = "pumi.repository"
 
 	jitEnv = "ACTIONS_RUNNER_INPUT_JITCONFIG"
 )
@@ -58,14 +60,16 @@ func (r *Runtime) podman(ctx context.Context, stdin io.Reader, args ...string) (
 }
 
 type Spec struct {
-	Name      string
-	ScaleSet  string
-	Image     string
-	Memory    string
-	CPUs      string
-	PidsLimit int
-	Extra     []string
-	JITConfig string
+	Name       string
+	Target     string
+	ScaleSet   string
+	Repository string
+	Image      string
+	Memory     string
+	CPUs       string
+	PidsLimit  int
+	Extra      []string
+	JITConfig  string
 }
 
 const startScript = `IFS= read -r j || exit 97
@@ -79,7 +83,9 @@ func runArgs(s Spec) []string {
 		"run", "--detach", "--rm",
 		"--name", s.Name,
 		"--label", LabelManaged + "=true",
+		"--label", LabelTarget + "=" + s.Target,
 		"--label", LabelScaleSet + "=" + s.ScaleSet,
+		"--label", LabelRepository + "=" + s.Repository,
 		"--init",
 		"--pull=never",
 		"--userns=auto",
@@ -116,10 +122,10 @@ func (r *Runtime) Remove(ctx context.Context, names ...string) error {
 	return err
 }
 
-func (r *Runtime) List(ctx context.Context, scaleSet string) ([]string, error) {
+func (r *Runtime) List(ctx context.Context, target string) ([]string, error) {
 	args := []string{"ps", "--all", "--filter", "label=" + LabelManaged + "=true"}
-	if scaleSet != "" {
-		args = append(args, "--filter", "label="+LabelScaleSet+"="+scaleSet)
+	if target != "" {
+		args = append(args, "--filter", "label="+LabelTarget+"="+target)
 	}
 	args = append(args, "--format", "{{.Names}}")
 	out, err := r.podman(ctx, nil, args...)

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +52,13 @@ type Target struct {
 }
 
 func (t Target) GitHubConfigURL() string { return "https://github.com/" + t.Repository }
+
+func (t Target) ID() string {
+	sum := sha256.Sum256([]byte(t.key()))
+	return hex.EncodeToString(sum[:4])
+}
+
+func (t Target) key() string { return strings.ToLower(t.Repository) + "/" + t.ScaleSet }
 
 var (
 	repoRe     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
@@ -169,12 +178,18 @@ func (c *Config) Validate() error {
 	if c.MaxRunners > 0 && sumIdle > c.MaxRunners {
 		add("the min_idle of all targets add up to %d, over max_runners %d", sumIdle, c.MaxRunners)
 	}
-	names := map[string]bool{}
+	keys := map[string]int{}
+	ids := map[string]int{}
 	for i, t := range c.Targets {
-		if names[t.ScaleSet] {
-			add("targets[%d].scale_set %q is used by another target; use a different name per target", i, t.ScaleSet)
+		if j, ok := keys[t.key()]; ok {
+			add("targets[%d] has the same repository and scale_set as targets[%d] (%s %q); use a different scale_set within a repository", i, j, t.Repository, t.ScaleSet)
+			continue
 		}
-		names[t.ScaleSet] = true
+		keys[t.key()] = i
+		if j, ok := ids[t.ID()]; ok {
+			add("targets[%d] and targets[%d] get the same ID %s; use a different scale_set", i, j, t.ID())
+		}
+		ids[t.ID()] = i
 	}
 	return errors.Join(errs...)
 }
@@ -196,4 +211,20 @@ func (c *Config) PrivateKey() (string, error) {
 		return "", errors.New("the App's private key is not in PEM format")
 	}
 	return string(b), nil
+}
+
+// ValidRepository reports whether s is an owner/name a target may use.
+func ValidRepository(s string) bool { return repoRe.MatchString(s) }
+
+// ValidScaleSet reports whether s is a scale set name a target may use.
+func ValidScaleSet(s string) bool { return scaleSetRe.MatchString(s) }
+
+// HasTarget reports whether a target of c uses the scale set name of repository.
+func (c *Config) HasTarget(repository, scaleSet string) bool {
+	for _, t := range c.Targets {
+		if strings.EqualFold(t.Repository, repository) && t.ScaleSet == scaleSet {
+			return true
+		}
+	}
+	return false
 }
