@@ -54,3 +54,7 @@ func (c *Capacity) Used() int {
 	defer c.mu.Unlock()
 	return c.used
 }
+
+func (c *Capacity) Max() int {
+	return c.max
+}
