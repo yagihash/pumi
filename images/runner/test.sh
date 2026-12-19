@@ -86,6 +86,7 @@ run sh -euc '
 
 # Without pumi's options too: the image itself must not give root, whatever runs it.
 echo "== no sudo without no-new-privileges"
+# shellcheck disable=SC2016 # expanded in the container
 "$ENGINE" run --rm --user runner "$IMAGE" sh -euc '
   if command -v sudo >/dev/null; then echo "sudo is in the image: $(command -v sudo)" >&2; exit 1; fi
   if [ -e /etc/sudoers ] || [ -e /etc/sudoers.d ]; then echo "/etc/sudoers is left" >&2; exit 1; fi
