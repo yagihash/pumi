@@ -53,8 +53,10 @@ jobs:
         name: Tag and size
         run: |
           set -euo pipefail
-          # The runner's version, read from the image (/home/runner/bin/Runner.Listener).
-          version="$(docker run --rm --entrypoint /home/runner/bin/Runner.Listener pumi-runner:build --version | tr -d '\r')"
+          # The runner's version, read from the image (/home/runner/bin/Runner.Listener). The image sets
+          # ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT, so the runner's log comes before it: take the line of the version alone.
+          version="$(docker run --rm --entrypoint /home/runner/bin/Runner.Listener pumi-runner:build --version |
+            tr -d '\r' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | tail -n 1 || true)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected runner version: ${version}"; exit 1; }
           # The run attempt too: "Re-run all jobs" builds the image again, and must not overwrite the tag of the first attempt.
           tag="${version}-$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
