@@ -13,8 +13,8 @@ concurrency:
 jobs:
   # Jobs with `runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}` run on the scale set the repository variable
   # PUMI_SMALL_RUNNER names (pumi-small), and on a hosted runner without it. Delete the variable to go back to hosted runners,
-  # e.g. when a release of pumi breaks its runners. The runner image has no sudo, no docker, no C compiler, no gh and no
-  # shellcheck, and one CPU: gh and shellcheck are installed when missing, and the jobs below that need more stay hosted.
+  # e.g. when a release of pumi breaks its runners. The runner image (ghcr.io/yagihash/pumi-runner) has gh and shellcheck but
+  # no sudo, no docker and no C compiler, and one CPU: the jobs below that need more stay hosted.
   changes:
     runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -29,7 +29,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/install-gh
       - run: gh auth setup-git
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,7 +48,6 @@ jobs:
               - 'LICENSE'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
-              - '.github/actions/**'
             vm:
               - 'deploy/vm/**'
               - '.github/workflows/ci.yml'
@@ -125,7 +123,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/install-shellcheck
       - run: shellcheck deploy/vm/*.sh scripts/*.sh
 
   # The Runner VM's firewall on a hosted runner: provision.sh as in the VM, then two containers probe each other.
@@ -179,9 +176,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # arbitre checks the scripts of `run:` with the shellcheck on the PATH, and skips them when there is none.
-      - uses: ./.github/actions/install-gh
-      - uses: ./.github/actions/install-shellcheck
+      # arbitre checks the scripts of `run:` with the shellcheck on the PATH, and skips them when there is none: fail here
+      # instead (e.g. on pumi-small with a runner image other than ghcr.io/yagihash/pumi-runner).
+      - run: shellcheck --version
 
       - uses: yagihash/actions/check-actions-security@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
 

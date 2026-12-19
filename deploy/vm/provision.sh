@@ -15,8 +15,58 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q --no-install-recommends podman catatonit nftables apparmor
 
+# The AppArmor profile of the runner containers: podman's default (containers-default-<version> of containers/common
+# v0.66.0), plus the signal and ptrace rules for stacked labels. With Ubuntu 26.04's AppArmor, the label of a process in a
+# container is stacked with crun's profile, and the default profile allows signals only to and from its own name, so
+# every signal inside a container, even to the process itself, is denied. The .NET runner then crashes now and then: the
+# GC fails to stop its threads and calls abort(), whose SIGABRT is denied too. kill and timeout in jobs, and the runner
+# cancelling a job's processes, fail the same way.
+# A stacked label lists its profiles by name, so containers-default-… comes before crun (containers-default-…//&crun)
+# while pumi-runner comes after it (crun//&pumi-runner, with --init as pumi starts runners). The fix in
+# containers/container-libs (PR 919) allows only peer=<name>//&*, which does not match the latter; *//&pumi-runner does.
+# Apart from the rules for stacked labels, keep this the same as podman's default: no looser.
+cat > /etc/apparmor.d/pumi-runner <<'EOF'
+# Written by pumi's deploy/vm/provision.sh; see the comment there.
+#include <tunables/global>
+profile pumi-runner flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  capability,
+  file,
+  umount,
+  signal (receive) peer=unconfined,
+  signal (send,receive) peer=pumi-runner,
+  signal (send,receive) peer=pumi-runner//&*,
+  signal (send,receive) peer=*//&pumi-runner,
+  signal (receive) peer={/usr/bin/,/usr/sbin/,}runc,
+  signal (receive) peer={/usr/bin/,/usr/sbin/,}crun*,
+  signal (receive) peer={/usr/bin/,/usr/sbin/,}podman,
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny mount,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+  ptrace (trace,read) peer=pumi-runner,
+  ptrace (trace,read) peer=pumi-runner//&*,
+  ptrace (trace,read) peer=*//&pumi-runner,
+}
+EOF
+apparmor_parser -r -W /etc/apparmor.d/pumi-runner
+
 mkdir -p /etc/containers/containers.conf.d
 cat > /etc/containers/containers.conf.d/50-pumi.conf <<'EOF'
+[containers]
+apparmor_profile = "pumi-runner"
+
 [network]
 firewall_driver = "nftables"
 EOF
@@ -93,3 +143,17 @@ echo "== check"
 podman info --format 'network={{.Host.NetworkBackend}} runtime={{.Host.OCIRuntime.Name}} storage={{.Store.GraphDriverName}} seccomp={{.Host.Security.SECCOMPEnabled}} apparmor={{.Host.Security.AppArmorEnabled}}'
 nft list tables
 journalctl --disk-usage
+grep '^pumi-runner ' /sys/kernel/security/apparmor/profiles
+
+# Signals inside a container, started as pumi starts runners (the runner image's runner is uid 1001; a number works with
+# any image): to a child and to the shell itself. podman reads nothing from stdin, which holds the rest of this script.
+signals="$(podman run --rm --init --pull=never --userns=auto --cap-drop=all --security-opt=no-new-privileges --user 1001 \
+  "$IMAGE" sh -c 'echo "label=$(cat /proc/self/attr/current)"; sleep 30 & kill -TERM $!; echo "kill child rc=$?"
+    trap "echo got USR1" USR1; kill -USR1 $$; echo "kill self rc=$?"' </dev/null 2>&1)" || true
+printf '%s\n' "$signals"
+for want in '^label=.*pumi-runner' '^kill child rc=0$' '^got USR1$' '^kill self rc=0$'; do
+  if ! printf '%s\n' "$signals" | grep -q "$want"; then
+    echo "provision.sh: signals in a container are denied, or its profile is not pumi-runner (no line $want)" >&2
+    exit 1
+  fi
+done
