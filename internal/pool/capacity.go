@@ -38,6 +38,18 @@ func (c *Capacity) Release() {
 	c.changed = make(chan struct{})
 }
 
+// Abandon gives back a slot that TryAcquire took but no runner used (its start failed), without waking anyone. A wake-up
+// would make the other targets try at once, and when every start fails for the same cause (the VM is down, GitHub fails)
+// their failures would wake each other without end. They try again at their next reconcile.
+func (c *Capacity) Abandon() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.used == 0 {
+		panic("pool: Abandon without TryAcquire")
+	}
+	c.used--
+}
+
 // Changed returns a channel that is closed at the next Release.
 func (c *Capacity) Changed() <-chan struct{} {
 	c.mu.Lock()

@@ -190,6 +190,14 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	// The idle runners of every target must fit under the shared cap at once, or some targets never get theirs.
+	sumIdle := 0
+	for _, t := range c.Targets {
+		sumIdle += t.MinIdle
+	}
+	if c.MaxRunners > 0 && sumIdle > c.MaxRunners {
+		add("the min_idle of all targets add up to %d, over max_runners %d", sumIdle, c.MaxRunners)
+	}
 	// Scale set names must be unique across targets too: they name the containers and the runners.
 	names := map[string]bool{}
 	for i, t := range c.Targets {

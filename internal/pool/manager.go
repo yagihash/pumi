@@ -126,9 +126,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.log.Info("shutting down: removing runners")
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
+	var swg sync.WaitGroup
 	for _, r := range runs {
-		r.scaler.Shutdown(sctx)
+		swg.Go(func() { r.scaler.Shutdown(sctx) })
 	}
+	swg.Wait()
 	return nil
 }
 

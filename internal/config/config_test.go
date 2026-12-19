@@ -42,6 +42,7 @@ func TestParseErrors(t *testing.T) {
 		"bad scale set":   strings.Replace(valid, `"tuna-rivus"`, `"Tuna Rivus"`, 1),
 		"positional arg":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"extra_podman_args": ["sh"]}`, 1),
 		"trailing data":   valid + "{}",
+		"idle over cap":   strings.Replace(strings.Replace(valid, `"max_runners": 4`, `"max_runners": 2`, 1), `"max_runners": 3}`, `"min_idle": 2, "max_runners": 3}`, 1),
 	}
 	for name, in := range cases {
 		if _, err := Parse([]byte(in)); err == nil {

@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -18,9 +19,10 @@ import (
 )
 
 type fakeClient struct {
-	mu      sync.Mutex
-	nextID  int
-	removed []int64
+	mu        sync.Mutex
+	nextID    int
+	removed   []int64
+	removeErr map[int64]error
 }
 
 func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -36,14 +38,18 @@ func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.Runn
 func (f *fakeClient) RemoveRunner(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.removeErr[id]; err != nil {
+		return err
+	}
 	f.removed = append(f.removed, id)
 	return nil
 }
 
 type fakeRuntime struct {
-	mu         sync.Mutex
-	containers map[string]bool
-	failStart  bool
+	mu          sync.Mutex
+	containers  map[string]bool
+	failStart   bool
+	removeCalls int
 }
 
 func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
@@ -59,6 +65,7 @@ func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
 func (f *fakeRuntime) Remove(_ context.Context, names ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.removeCalls++
 	for _, n := range names {
 		delete(f.containers, n)
 	}
@@ -142,7 +149,7 @@ func TestScaleUpToAssignedPlusIdleWithinCaps(t *testing.T) {
 
 func TestSharedCapAndJobLifecycle(t *testing.T) {
 	capacity := NewCapacity(2)
-	a, _, rtA, stA := newTestScaler(t, config.Target{Repository: "o/a", ScaleSet: "a", MaxRunners: 5}, capacity)
+	a, cA, rtA, stA := newTestScaler(t, config.Target{Repository: "o/a", ScaleSet: "a", MaxRunners: 5}, capacity)
 	b, _, _, _ := newTestScaler(t, config.Target{Repository: "o/b", ScaleSet: "b", MaxRunners: 5}, capacity)
 	ctx := context.Background()
 
@@ -179,6 +186,9 @@ func TestSharedCapAndJobLifecycle(t *testing.T) {
 	if rtA.containers[name] || stA.recs[name].Name != "" {
 		t.Fatal("the runner of the completed job was not removed")
 	}
+	if len(cA.removed) != 1 {
+		t.Fatalf("the registration of the completed job's runner was not removed: %v", cA.removed)
+	}
 	// The freed slot goes to b at its next reconcile.
 	b.Reconcile(ctx)
 	if idle, _ := b.Counts(); idle != 1 {
@@ -209,11 +219,18 @@ func TestFailedStartReleasesSlotAndCleansUp(t *testing.T) {
 	capacity := NewCapacity(3)
 	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
 	rt.failStart = true
+	changed := capacity.Changed()
 	if err := s.Scale(context.Background(), stats(0)); err != nil {
 		t.Fatalf("a failed start must not stop the listener: %v", err)
 	}
 	if capacity.Used() != 0 || len(st.recs) != 0 || len(c.removed) != 1 {
 		t.Fatalf("used=%d records=%d removed=%v", capacity.Used(), len(st.recs), c.removed)
+	}
+	// A failed start must not wake the other targets: their failures would wake this one again, without end.
+	select {
+	case <-changed:
+		t.Fatal("a failed start signalled Changed")
+	default:
 	}
 	rt.failStart = false
 	s.Reconcile(context.Background())
@@ -266,8 +283,85 @@ func TestShutdownRemovesEverything(t *testing.T) {
 	if err := s.Scale(context.Background(), stats(0)); err != nil {
 		t.Fatal(err)
 	}
+	rt.removeCalls = 0
 	s.Shutdown(context.Background())
 	if len(rt.containers) != 0 || len(st.recs) != 0 || capacity.Used() != 0 || len(c.removed) != 2 {
 		t.Fatalf("containers=%d records=%d used=%d removed=%v", len(rt.containers), len(st.recs), capacity.Used(), c.removed)
+	}
+	if rt.removeCalls != 1 {
+		t.Fatalf("containers removed in %d calls, want one", rt.removeCalls)
+	}
+}
+
+func TestShutdownKeepsRecordWhenRegistrationRemains(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, _, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 2, MaxRunners: 2}, capacity)
+	if err := s.Scale(context.Background(), stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	c.removeErr = map[int64]error{1: context.DeadlineExceeded}
+	s.Shutdown(context.Background())
+	if len(st.recs) != 1 || st.recs[firstName(st)].RunnerID != 1 {
+		t.Fatalf("records=%v, want only runner 1's, for the sweep", st.recs)
+	}
+	if capacity.Used() != 0 {
+		t.Fatalf("used=%d", capacity.Used())
+	}
+}
+
+func firstName(st *fakeStore) string {
+	for n := range st.recs {
+		return n
+	}
+	return ""
+}
+
+func TestScaleDownRetiresIdleRunners(t *testing.T) {
+	capacity := NewCapacity(10)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 5}, capacity)
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(3)); err != nil {
+		t.Fatal(err)
+	}
+	var busyName string
+	for n := range rt.containers {
+		busyName = n
+		break
+	}
+	started := &scaleset.RunnerScaleSetMessage{JobStartedMessages: []*scaleset.JobStarted{{RunnerName: busyName}}}
+	if err := s.Scale(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	// Two of the jobs are cancelled before a runner takes them.
+	changed := capacity.Changed()
+	if err := s.Scale(ctx, stats(1)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, busy := s.Counts(); idle != 0 || busy != 1 {
+		t.Fatalf("idle=%d busy=%d, want only the busy runner", idle, busy)
+	}
+	if !rt.containers[busyName] || len(rt.containers) != 1 || len(st.recs) != 1 || capacity.Used() != 1 || len(c.removed) != 2 {
+		t.Fatalf("containers=%v records=%d used=%d removed=%v", rt.containers, len(st.recs), capacity.Used(), c.removed)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("freed slots did not wake the other targets")
+	}
+}
+
+func TestScaleDownKeepsRunnerThatGotAJob(t *testing.T) {
+	capacity := NewCapacity(10)
+	s, c, rt, _ := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 5}, capacity)
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(1)); err != nil {
+		t.Fatal(err)
+	}
+	c.removeErr = map[int64]error{1: fmt.Errorf("remove: %w", scaleset.JobStillRunningError)}
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, busy := s.Counts(); idle != 0 || busy != 1 || len(rt.containers) != 1 {
+		t.Fatalf("idle=%d busy=%d containers=%d, want the runner kept as busy", idle, busy, len(rt.containers))
 	}
 }

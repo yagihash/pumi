@@ -20,4 +20,15 @@ func TestCapacity(t *testing.T) {
 	if c.Used() != 1 || !c.TryAcquire() {
 		t.Fatal("the released slot is not free")
 	}
+
+	ch = c.Changed()
+	c.Abandon()
+	select {
+	case <-ch:
+		t.Fatal("Abandon signalled Changed")
+	default:
+	}
+	if c.Used() != 1 {
+		t.Fatalf("used=%d after Abandon, want 1", c.Used())
+	}
 }

@@ -12,11 +12,19 @@
 #   - netavark's firewall driver fixed to nftables (iptables is not installed)
 #   - subordinate IDs for --userns=auto (a separate, unprivileged ID range per container)
 #   - a firewall of the VM's own (table inet pumi_vm): containers reach neither the VM itself nor any non-public address,
-#     except the DNS of incusbr0. It is in addition to the host's firewall, which allows the VM out to public addresses only.
+#     except the DNS of incusbr0 (the VM's default gateway, found here; set HOST_DNS to give another). It is in addition to the host's firewall, which allows the VM out to public addresses only.
 #   - the runner image, pulled
 set -eu
 
-HOST_DNS="${HOST_DNS:-10.218.0.1}"
+# incusbr0 gets a random 10.x.y.1/24 when Incus is set up, and its dnsmasq answers DNS on that address: the VM's gateway.
+HOST_DNS="${HOST_DNS:-$(ip -4 route show default | awk '{ print $3; exit }')}"
+case "$HOST_DNS" in
+  *[!0-9.]* | '')
+    echo "provision.sh: cannot find the DNS of incusbr0 (the VM's default gateway); set HOST_DNS" >&2
+    exit 1
+    ;;
+esac
+echo "== containers may reach DNS at $HOST_DNS"
 IMAGE="${IMAGE:-ghcr.io/actions/actions-runner:latest}"
 
 export DEBIAN_FRONTEND=noninteractive
