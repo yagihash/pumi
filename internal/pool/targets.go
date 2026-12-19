@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 
@@ -170,6 +171,22 @@ func (s *targetSet) scalers() []*Scaler {
 	out := make([]*Scaler, 0, len(s.runs))
 	for _, r := range s.runs {
 		out = append(out, r.scaler)
+	}
+	return out
+}
+
+// list returns the targets served, ordered by their keys.
+func (s *targetSet) list() []*targetRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := make([]string, 0, len(s.runs))
+	for k := range s.runs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]*targetRun, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, s.runs[k])
 	}
 	return out
 }

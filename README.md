@@ -106,6 +106,29 @@ directory), whatever naming an earlier version used. If it cannot remove the con
 again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
 minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
 
+## Measuring
+
+pumi logs JSON lines to the journal (`journalctl -u pumi -o cat`). These tell how busy it is and where jobs wait:
+
+- `runner started`: `startup_ms` is the time to start a runner, from asking GitHub for its JIT config (`jit_ms`) to the end
+  of `podman run` (`podman_run_ms`).
+- `stats`, every minute for each target: `idle` and `busy` runners, `assigned` (the jobs GitHub has assigned to the scale
+  set), `want` (`min_idle` + `assigned`, within the target's `max_runners`), and `over_target_max` (what the target's
+  `max_runners` cut off). `cap_denied` counts the times in that minute the shared `max_runners` made the target wait for a
+  slot (about one for each runner that had to wait), and `cap_wait_ms` is how long in that minute it waited.
+- `stats total`, every minute: the sums of all targets, and `shared_used` and `shared_max` of the shared cap.
+
+`job started` is not when the job started: GitHub may send it together with `job completed`. Take the start from the API:
+[`scripts/job-times.sh`](scripts/job-times.sh) shows, per `runs-on` label, how long jobs waited for a runner (`created_at`
+to `started_at`) and how long they ran (median, p90, max). Give it hosted labels too to compare:
+
+```sh
+scripts/job-times.sh -R yagihash/rivus -l tuna-gate -l ubuntu-latest -s 2026-12-01 -u 2026-12-14
+```
+
+A wait much longer than `startup_ms` with `cap_wait_ms` near zero is spent on GitHub's side; a long `cap_wait_ms` or a
+non-zero `over_target_max` says a cap is too low.
+
 ## Rebuilding the Runner VM
 
 Containers are removed after each job, but the VM (its image store, logs and packages) stays. So that a VM spoiled by an

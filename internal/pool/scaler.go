@@ -62,6 +62,14 @@ type Scaler struct {
 	acquirer JobAcquirer
 	runners  map[string]*runnerInfo
 	assigned int
+
+	// The shared cap, since the last TakeStats: how many times it made the
+	// target wait for a slot, and for how long in all. A wait starts when the
+	// cap refuses a runner the target wants and ends when the target gets a
+	// slot or no longer wants more runners.
+	capDenied       int
+	capWait         time.Duration
+	capBlockedSince time.Time
 }
 
 var _ listener.Scaler = (*Scaler)(nil)
@@ -144,15 +152,29 @@ func (s *Scaler) ensure(ctx context.Context) {
 			return
 		}
 		if !s.capacity.TryAcquire() {
+			if s.capBlockedSince.IsZero() {
+				s.capDenied++
+				s.capBlockedSince = s.now()
+			}
 			s.log.Debug("shared cap reached; waiting for a free slot", "have", len(s.runners), "want", s.desiredLocked())
 			return
 		}
+		s.endCapWaitLocked()
 		if err := s.startLocked(ctx); err != nil {
 			s.capacity.Abandon()
 			s.log.Error("start runner", "error", err)
 			return
 		}
 	}
+	s.endCapWaitLocked()
+}
+
+func (s *Scaler) endCapWaitLocked() {
+	if s.capBlockedSince.IsZero() {
+		return
+	}
+	s.capWait += s.now().Sub(s.capBlockedSince)
+	s.capBlockedSince = time.Time{}
 }
 
 func (s *Scaler) shrinkLocked(ctx context.Context) {
@@ -195,10 +217,12 @@ func randomSuffix() string {
 
 func (s *Scaler) startLocked(ctx context.Context) error {
 	name := "pumi-" + s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
+	begin := s.now()
 	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
+	jitDone := s.now()
 	id := 0
 	if jit.Runner != nil {
 		id = jit.Runner.ID
@@ -214,6 +238,7 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 		Memory: s.runner.Memory, CPUs: s.runner.CPUs, PidsLimit: s.runner.PidsLimit, Extra: s.runner.ExtraPodmanArgs,
 		JITConfig: jit.EncodedJITConfig,
 	}
+	podmanBegin := s.now()
 	if err := s.rt.Start(ctx, spec); err != nil {
 		cctx, cancel := cleanupContext(ctx)
 		defer cancel()
@@ -227,8 +252,10 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 		}
 		return fmt.Errorf("start container: %w", err)
 	}
-	s.runners[name] = &runnerInfo{id: id, started: s.now()}
-	s.log.Info("runner started", "runner", name, "runner_id", id, "runners", len(s.runners), "shared_used", s.capacity.Used())
+	end := s.now()
+	s.runners[name] = &runnerInfo{id: id, started: end}
+	s.log.Info("runner started", "runner", name, "runner_id", id, "runners", len(s.runners), "shared_used", s.capacity.Used(),
+		"startup_ms", end.Sub(begin).Milliseconds(), "jit_ms", jitDone.Sub(begin).Milliseconds(), "podman_run_ms", end.Sub(podmanBegin).Milliseconds())
 	return nil
 }
 
@@ -359,4 +386,52 @@ func (s *Scaler) Counts() (idle, busy int) {
 		}
 	}
 	return idle, busy
+}
+
+// Stats is what a target looked like when TakeStats was called, and what the
+// shared cap did to it since the call before.
+type Stats struct {
+	Idle, Busy int
+	// Assigned is TotalAssignedJobs of the last statistics GitHub sent.
+	Assigned int
+	// Want is the number of runners the target wants: MinIdle + Assigned,
+	// within the target's MaxRunners.
+	Want int
+	// OverTargetMax is how many runners the target's MaxRunners kept it from
+	// wanting.
+	OverTargetMax int
+	// CapDenied counts the waits for a slot of the shared cap that began, and
+	// CapWait is how long the target waited for one in all. A wait that goes
+	// on counts in CapWait of every TakeStats, but in CapDenied only once.
+	CapDenied int
+	CapWait   time.Duration
+}
+
+// TakeStats returns the stats of the target and starts counting CapDenied and
+// CapWait again from zero.
+func (s *Scaler) TakeStats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Stats{
+		Assigned:      s.assigned,
+		Want:          s.desiredLocked(),
+		OverTargetMax: max(0, s.target.MinIdle+s.assigned-s.target.MaxRunners),
+		CapDenied:     s.capDenied,
+		CapWait:       s.capWait,
+	}
+	for _, r := range s.runners {
+		if r.busy {
+			st.Busy++
+		} else {
+			st.Idle++
+		}
+	}
+	if !s.capBlockedSince.IsZero() {
+		now := s.now()
+		st.CapWait += now.Sub(s.capBlockedSince)
+		s.capBlockedSince = now
+	}
+	s.capDenied = 0
+	s.capWait = 0
+	return st
 }

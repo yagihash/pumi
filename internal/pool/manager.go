@@ -24,6 +24,7 @@ const (
 	defaultRunnerGroupID = 1
 
 	reconcileInterval = 20 * time.Second
+	statsInterval     = time.Minute
 	shutdownTimeout   = 90 * time.Second
 	minBackoff        = 5 * time.Second
 	maxBackoff        = 5 * time.Minute
@@ -132,6 +133,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		wg.Go(func() { m.removeExcluded(ctx) })
 	}
 	wg.Go(func() { m.refreshImage(ctx) })
+	wg.Go(func() { m.statsLoop(ctx) })
 	wg.Go(func() { m.retryLeftoversLoop(ctx) })
 	if inst != nil {
 		wg.Go(func() { m.refreshAutoTargets(ctx, inst) })
@@ -448,6 +450,46 @@ func (m *Manager) refreshImage(ctx context.Context) {
 		}
 		m.log.Info("runner image refreshed", "image", m.cfg.Runner.Image)
 	}
+}
+
+func (m *Manager) statsLoop(ctx context.Context) {
+	t := time.NewTicker(statsInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		logStats(m.log, m.cap, m.targets.list())
+	}
+}
+
+// logStats writes a "stats" record for each target and a "stats total" record
+// for all of them. The counts of the shared cap cover the time since the
+// records before.
+func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
+	// A scaler holds its lock while it starts a runner; take the stats of all
+	// targets at once so that a slow start delays only its own target.
+	all := make([]Stats, len(runs))
+	var wg sync.WaitGroup
+	for i, r := range runs {
+		wg.Go(func() { all[i] = r.scaler.TakeStats() })
+	}
+	wg.Wait()
+	var idle, busy, assigned, denied int
+	for i, r := range runs {
+		st := all[i]
+		idle += st.Idle
+		busy += st.Busy
+		assigned += st.Assigned
+		denied += st.CapDenied
+		r.log.Info("stats", "idle", st.Idle, "busy", st.Busy, "assigned", st.Assigned, "want", st.Want,
+			"max_runners", r.t.MaxRunners, "over_target_max", st.OverTargetMax,
+			"cap_denied", st.CapDenied, "cap_wait_ms", st.CapWait.Milliseconds())
+	}
+	log.Info("stats total", "idle", idle, "busy", busy, "assigned", assigned,
+		"shared_used", capacity.Used(), "shared_max", capacity.Max(), "cap_denied", denied)
 }
 
 // targetLogger adds the attributes that identify a target to every record.
