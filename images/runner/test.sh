@@ -55,6 +55,7 @@ run bash -euo pipefail -c '
   check python3 --version
   check pip --version
   check git --version
+  check git-lfs --version
   check curl --version
   check jq --version
   [ "$(shellcheck --version | sed -n "s/^version: //p")" = 0.12.0 ]
@@ -81,6 +82,16 @@ run sh -euc '
   echo "no sudo"
   if touch /usr/local/bin/pumi-test 2>/dev/null; then echo "/usr/local/bin is writable" >&2; exit 1; fi
   echo "system directories are read-only to runner"
+'
+
+# Without pumi's options too: the image itself must not give root, whatever runs it.
+echo "== no sudo without no-new-privileges"
+"$ENGINE" run --rm --user runner "$IMAGE" sh -euc '
+  if command -v sudo >/dev/null; then echo "sudo is in the image: $(command -v sudo)" >&2; exit 1; fi
+  if [ -e /etc/sudoers ] || [ -e /etc/sudoers.d ]; then echo "/etc/sudoers is left" >&2; exit 1; fi
+  if id -nG | tr " " "\n" | grep -qx sudo; then echo "runner is in the sudo group" >&2; exit 1; fi
+  if su -c true root </dev/null 2>/dev/null; then echo "su to root works" >&2; exit 1; fi
+  echo "no sudo, no su: $(id)"
 '
 
 echo "OK: $IMAGE"

@@ -29,6 +29,39 @@ env:
   REPOSITORY: ghcr.io/yagihash/pumi-runner
 
 jobs:
+  # The runner does not update itself (pumi's runners are JIT, with updates disabled), so its version is the one the base
+  # image pins, and GitHub stops giving jobs to runners some weeks after a newer release. Renovate merges the update of
+  # the base 7 days after a release; this fails when the pinned runner is behind a release older than 14 days, so that
+  # a Renovate PR left waiting is noticed (the weekly run, mail of a failed run) before GitHub's cut-off.
+  runner-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pinned runner with the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_AGE_DAYS: "14"
+        run: |
+          set -euo pipefail
+          pinned="$(sed -n 's|^FROM ghcr.io/actions/actions-runner:\([0-9.]*\)@.*|\1|p' images/runner/Containerfile)"
+          [[ "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no pinned runner version in the Containerfile"; exit 1; }
+          read -r latest published < <(gh api repos/actions/runner/releases/latest --jq '"\(.tag_name | ltrimstr("v")) \(.published_at)"')
+          echo "pinned ${pinned}; latest ${latest}, released ${published}"
+          if [ "$pinned" = "$latest" ] || [ "$(printf '%s\n%s\n' "$pinned" "$latest" | sort -V | tail -n 1)" = "$pinned" ]; then
+            exit 0
+          fi
+          age_days=$(( ($(date -u +%s) - $(date -u -d "$published" +%s)) / 86400 ))
+          if [ "$age_days" -gt "$MAX_AGE_DAYS" ]; then
+            echo "::error::the runner ${pinned} is behind ${latest}, released ${age_days} days ago: merge the Renovate PR for ghcr.io/actions/actions-runner in images/runner/Containerfile"
+            exit 1
+          fi
+          echo "::warning::the runner ${pinned} is behind ${latest} (released ${age_days} days ago); Renovate updates it 7 days after the release"
+
   # Runs the build (apt, curl from the Containerfile) with a read-only token and nothing else.
   build:
     runs-on: ubuntu-latest

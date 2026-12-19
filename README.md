@@ -127,15 +127,16 @@ to use it (see [`docs/operations.md`](docs/operations.md#switching-the-runner-im
 | gh | GitHub CLI's apt repository (`cli.github.com/packages`; its keys are checked against their fingerprints). Ubuntu's gh is too old to work. |
 | shellcheck | the release binary, version and sha256 pinned (Ubuntu's is older) |
 | yq ([mikefarah/yq](https://github.com/mikefarah/yq)) | the release binary, version and sha256 pinned (Ubuntu's `yq` is another tool) |
-| xz-utils, zstd, zip, rsync, file, tree, sqlite3, openssh-client, gnupg, wget | Ubuntu |
+| git-lfs, xz-utils, zstd, zip, rsync, file, tree, sqlite3, openssh-client, gnupg, wget | Ubuntu |
 | python3 with pip and venv | Ubuntu |
 
-There is no sudo and no docker, and no toolchains of languages other than Python: use the `setup-*` actions (Go, Node.js
+There is no sudo: the base's sudo (passwordless for `runner`) is removed, so the image gives no root even without pumi's
+`no-new-privileges`. There is no docker, and no toolchains of languages other than Python: use the `setup-*` actions (Go, Node.js
 and so on). The base's user (`runner`), working directory, environment and `/home/runner/run.sh` are kept, as pumi runs
 `/home/runner/run.sh` as `runner`.
 
 The workflow builds the image on pull requests and checks it with [`images/runner/test.sh`](images/runner/test.sh) (every
-command runs, the user is `runner`, sudo does not work, the configuration is the base's) without pushing it. On main (a
+command runs, the user is `runner`, there is no sudo with or without pumi's options, the configuration is the base's) without pushing it. On main (a
 push that changes `images/runner/` or the workflow, every Monday, or by hand) it pushes the image as `latest` and as
 `<runner version>-<date>.<run number>.<run attempt>` (for example `2.339.1-20261220.12.1`), which is never overwritten, and attests the
 digest. The weekly build brings in the updates of Ubuntu's packages (`apt-get upgrade`) and of gh.
@@ -147,8 +148,9 @@ To add a command:
 - Add a check of it to `images/runner/test.sh` (at least `--version`).
 
 Renovate updates the base image (its tag and digest in `FROM`), and merges minor and patch updates by itself 7 days after
-the release. Do not leave a major one waiting long: the runner does not update itself, and GitHub stops giving jobs to
-runners older than the versions it supports. shellcheck and yq are updated by hand, with their sha256.
+the release. The runner does not update itself, and GitHub stops giving jobs to runners some weeks after a newer release:
+the job `runner-version` of the workflow fails when the pinned runner is behind a release older than 14 days (a Renovate
+PR left waiting, a major update), and the weekly run makes this show up as a failed run. shellcheck and yq are updated by hand, with their sha256.
 
 ## Measuring
 
