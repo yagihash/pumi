@@ -97,7 +97,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		log.Error("start", "error", err)
 		return 1
 	}
-	log.Info("pumi starting", "version", version, "commit", commit, "targets", len(cfg.Targets), "max_runners", cfg.MaxRunners, "vm", cfg.Incus.Instance)
+	log.Info("pumi starting", "version", version, "commit", commit, "targets", len(cfg.Targets), "auto_targets", cfg.AutoTargets.Enabled, "max_runners", cfg.MaxRunners, "vm", cfg.Incus.Instance)
 	if err := m.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("pumi stopped", "error", err)
 		return 1
