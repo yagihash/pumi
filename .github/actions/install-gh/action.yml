@@ -1,0 +1,36 @@
+name: Install gh when missing
+description: >-
+  Put the GitHub CLI on the PATH when the runner has none (the runner image of
+  pumi has none; a hosted runner has one and is left as it is). The release is
+  pinned, and its sha256 is checked before anything is unpacked.
+runs:
+  using: composite
+  steps:
+    - name: Install gh when missing
+      shell: bash
+      env:
+        DEST: ${{ runner.temp }}/install-gh
+      run: |
+        set -euo pipefail
+        if command -v gh >/dev/null; then
+          gh --version | head -n 1
+          exit 0
+        fi
+        # sha256 from gh_<version>_checksums.txt of the release (the archives carry build provenance attestations of cli/cli)
+        version=2.108.0
+        case "${RUNNER_ARCH}" in
+          X64) arch=amd64 sha256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;;
+          ARM64) arch=arm64 sha256=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;;
+          *) echo "::error::no pinned gh for the runner architecture ${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        [ "${RUNNER_OS}" = "Linux" ] || { echo "::error::no pinned gh for the runner OS ${RUNNER_OS}"; exit 1; }
+        name="gh_${version}_linux_${arch}"
+        mkdir -p "${DEST}"
+        cd "${DEST}"
+        curl --fail --silent --show-error --location --retry 3 --output "${name}.tar.gz" \
+          "https://github.com/cli/cli/releases/download/v${version}/${name}.tar.gz"
+        echo "${sha256}  ${name}.tar.gz" | sha256sum --check --strict
+        tar xzf "${name}.tar.gz" "${name}/bin/gh"
+        rm "${name}.tar.gz"
+        echo "${DEST}/${name}/bin" >> "${GITHUB_PATH}"
+        "${DEST}/${name}/bin/gh" --version | head -n 1
