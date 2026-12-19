@@ -36,6 +36,11 @@ type Runtime interface {
 	List(ctx context.Context, target string) ([]string, error)
 }
 
+// MaxRunnersSetter is the part of the listener that tells GitHub how many jobs the scale set may take.
+type MaxRunnersSetter interface {
+	SetMaxRunners(count int)
+}
+
 type Store interface {
 	Put(r state.Runner) error
 	Delete(name string) error
@@ -82,6 +87,10 @@ type Scaler struct {
 	runners  map[string]*runnerInfo
 	assigned int
 	stopping bool
+	// draining is set when pumi is about to stop: the scaler takes no jobs, starts no runners and retires the idle ones,
+	// and the busy ones finish their jobs.
+	draining bool
+	listener MaxRunnersSetter
 	// shutdownCtx is the context of Shutdown, once it began.
 	shutdownCtx context.Context
 	// exiting holds the runners whose job completed while pumi waits for them to exit. They keep their slot of the
@@ -126,6 +135,37 @@ func (s *Scaler) SetAcquirer(a JobAcquirer) {
 	s.mu.Unlock()
 }
 
+// SetListener gives the scaler the listener to tell, when pumi drains, that the scale set takes no more jobs. A listener
+// set while the scaler drains is told at once.
+func (s *Scaler) SetListener(l MaxRunnersSetter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listener = l
+	if s.draining && l != nil {
+		l.SetMaxRunners(0)
+	}
+}
+
+// Drain makes the scaler stop taking jobs and starting runners, and retires its idle runners. The busy runners are left
+// to finish their jobs and exit; Pending tells how many are left.
+func (s *Scaler) Drain(ctx context.Context) {
+	s.mu.Lock()
+	s.draining = true
+	if s.listener != nil {
+		s.listener.SetMaxRunners(0)
+	}
+	s.mu.Unlock()
+	s.ensure(ctx)
+}
+
+// Pending returns the number of runners that drain waits for: those with a runner (idle ones that could not be retired
+// yet, and busy ones) and those that exit after their job.
+func (s *Scaler) Pending() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.runners) + len(s.exiting)
+}
+
 const cleanupTimeout = time.Minute
 
 func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -143,12 +183,18 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		}
 		s.mu.Lock()
 		a := s.acquirer
+		draining := s.draining
 		s.mu.Unlock()
-		if a == nil {
+		switch {
+		case draining:
+			// The jobs stay queued on GitHub for the pumi that starts next.
+			s.log.Info("draining; leaving the available jobs for the next start", "jobs", len(ids))
+		case a == nil:
 			return errors.New("no message session to acquire jobs with")
-		}
-		if _, err := a.AcquireJobs(ctx, ids); err != nil {
-			return fmt.Errorf("acquire jobs: %w", err)
+		default:
+			if _, err := a.AcquireJobs(ctx, ids); err != nil {
+				return fmt.Errorf("acquire jobs: %w", err)
+			}
 		}
 	}
 
@@ -173,6 +219,9 @@ func (s *Scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 }
 
 func (s *Scaler) desiredLocked() int {
+	if s.draining {
+		return 0
+	}
 	return min(s.target.MaxRunners, s.target.MinIdle+s.assigned)
 }
 

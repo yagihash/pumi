@@ -11,7 +11,9 @@ LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-
 Restart=on-failure
 RestartSec=15s
 KillMode=mixed
-TimeoutStopSec=150s
+# On SIGTERM pumi waits up to drain_timeout_seconds (default 120) for the running jobs, then removes the runners (up to
+# 45 s). Raise this with drain_timeout_seconds.
+TimeoutStopSec=180s
 
 User=pumi
 Group=pumi

@@ -15,8 +15,10 @@ layout of the README and of [`deploy/`](../deploy):
 
 Commands with `sudo` run on the host; the others run on any machine with `gh` logged in.
 
-Restarting or stopping pumi cuts off the jobs that are running (pumi removes every runner container on start and on
-stop). Before one, see whether runners are busy:
+Restarting or stopping pumi waits for the jobs that are running, up to `drain_timeout_seconds` (default 120 s; see
+[Stopping](../README.md#stopping)): pumi takes no new jobs meanwhile (they stay queued for the next start), and cuts off
+the jobs still running after that. `systemctl restart pumi` returns when the drain ends. To stop at once, run
+`sudo systemctl kill --kill-whom=main pumi` while it drains. Before a restart, see whether runners are busy:
 
 ```sh
 journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
@@ -76,7 +78,7 @@ Check both before the binary goes on the host.
    sudo systemctl daemon-reload
    ```
 
-3. Swap the binary and restart (this cuts off running jobs; see above):
+3. Swap the binary and restart (this waits for running jobs; see above):
 
    ```sh
    sudo cp -p /usr/local/bin/pumi /usr/local/bin/pumi.prev
@@ -163,7 +165,7 @@ from the App): renew it too.
    The fingerprint must be the one of step 2. `--name` must be `github-app-key`, the name in `LoadCredentialEncrypted=`
    of the unit; a credential sealed with another name does not decrypt under it.
 
-5. Put it in place and restart pumi (this cuts off running jobs):
+5. Put it in place and restart pumi (this waits for running jobs; see above):
 
    ```sh
    sudo mv /etc/credstore.encrypted/pumi-github-app-key.new /etc/credstore.encrypted/pumi-github-app-key
@@ -196,7 +198,7 @@ policy first: Settings → Actions → General → "Require approval for all ext
 
 ### With `targets`
 
-Edit the configuration, check it, and restart pumi (this cuts off running jobs):
+Edit the configuration, check it, and restart pumi (this waits for running jobs; see above):
 
 ```sh
 sudo cp -p /etc/pumi/config.json /etc/pumi/config.json.prev
@@ -355,7 +357,7 @@ It reads the attestation from GitHub's API; `--bundle-from-oci` reads the one in
 
 ### Using it on the host
 
-Change `runner.image` and restart pumi (this cuts off running jobs; see above):
+Change `runner.image` and restart pumi (this waits for running jobs; see above):
 
 ```sh
 sudo incus exec pumi-runner -- podman pull ghcr.io/yagihash/pumi-runner:latest   # fails while the package is private

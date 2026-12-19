@@ -23,7 +23,7 @@ func TestParseValid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Incus.Command != "incus" || c.Runner.Image != "ghcr.io/actions/actions-runner:latest" || c.Runner.PidsLimit != 4096 || c.Runner.ImageRefreshHours != 24 || c.Runner.ExitTimeoutSeconds != DefaultExitTimeoutSeconds {
+	if c.Incus.Command != "incus" || c.Runner.Image != "ghcr.io/actions/actions-runner:latest" || c.Runner.PidsLimit != 4096 || c.Runner.ImageRefreshHours != 24 || c.Runner.ExitTimeoutSeconds != DefaultExitTimeoutSeconds || c.DrainTimeoutSeconds != DefaultDrainTimeoutSeconds {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	if got := c.Targets[0].GitHubConfigURL(); got != "https://github.com/yagihash/rivus" {
@@ -45,6 +45,8 @@ func TestParseErrors(t *testing.T) {
 		"trailing data":   valid + "{}",
 		"negative exit":   strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"exit_timeout_seconds": -1}`, 1),
 		"long exit":       strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"exit_timeout_seconds": 3601}`, 1),
+		"negative drain":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "drain_timeout_seconds": -1`, 1),
+		"long drain":      strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "drain_timeout_seconds": 3601`, 1),
 		"idle over cap":   strings.Replace(strings.Replace(valid, `"max_runners": 4`, `"max_runners": 2`, 1), `"max_runners": 3}`, `"min_idle": 2, "max_runners": 3}`, 1),
 	}
 	for name, in := range cases {

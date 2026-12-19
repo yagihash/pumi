@@ -89,7 +89,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	ctx, drain, stop := handleSignals(sigs, log)
 	defer stop()
 
 	m, err := pool.NewManager(cfg, log, version, commit)
@@ -98,12 +101,40 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	log.Info("pumi starting", "version", version, "commit", commit, "targets", len(cfg.Targets), "auto_targets", cfg.AutoTargets.Enabled, "max_runners", cfg.MaxRunners, "vm", cfg.Incus.Instance)
-	if err := m.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+	if err := m.Run(ctx, drain); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("pumi stopped", "error", err)
 		return 1
 	}
 	log.Info("pumi stopped")
 	return 0
+}
+
+// handleSignals turns the signals of sigs into how pumi stops. The first SIGTERM (systemctl stop or restart) closes
+// drain: pumi takes no new jobs and waits for the running ones. SIGINT, or a second signal while pumi drains, ends ctx:
+// pumi removes the runners at once.
+func handleSignals(sigs <-chan os.Signal, log *slog.Logger) (context.Context, <-chan struct{}, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	drain := make(chan struct{})
+	go func() {
+		draining := false
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case sig := <-sigs:
+				if sig == syscall.SIGTERM && !draining {
+					draining = true
+					log.Info("stop requested; draining (send SIGTERM or SIGINT again to stop at once)", "signal", sig.String())
+					close(drain)
+					continue
+				}
+				log.Info("stopping at once", "signal", sig.String())
+				cancel()
+				return
+			}
+		}
+	}()
+	return ctx, drain, cancel
 }
 
 func runDeleteScaleSet(args []string, stdout, stderr io.Writer) int {

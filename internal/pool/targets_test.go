@@ -190,3 +190,25 @@ func TestRefreshFollowsInstallation(t *testing.T) {
 	}
 	s.stopAll(ctx)
 }
+
+func TestTargetSetApplyStopsWhenDraining(t *testing.T) {
+	h := newFakeHooks(t)
+	s := newTargetSet(h, discardLog())
+	ctx := t.Context()
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+	b := config.Target{Repository: "o/b", ScaleSet: "pumi-small", MaxRunners: 1}
+	s.apply(ctx, []config.Target{a})
+
+	stop, cancel := context.WithCancel(ctx)
+	cancel()
+	s.applyUntil(ctx, stop, []config.Target{b})
+	if got, want := sortedKeys(s), []string{"o/a/pumi-small"}; !slices.Equal(got, want) {
+		t.Fatalf("served %v, want %v: a drain must not start or remove targets", got, want)
+	}
+	// The targets started before keep being served on ctx.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.serving["o/a"] {
+		t.Fatal("o/a stopped being served")
+	}
+}
