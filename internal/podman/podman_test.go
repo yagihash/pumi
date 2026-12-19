@@ -160,3 +160,14 @@ func TestWaitCanceled(t *testing.T) {
 		t.Fatalf("exited=%v err=%v, want an error when the wait was canceled", exited, err)
 	}
 }
+
+func TestReady(t *testing.T) {
+	r, calls := fake("")
+	if err := r.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"exec", "vm", "--force-noninteractive", "--", "true"}
+	if len(*calls) != 1 || (*calls)[0].name != "incus" || !slices.Equal((*calls)[0].args, want) {
+		t.Fatalf("calls = %+v, want incus %v", *calls, want)
+	}
+}

@@ -24,6 +24,13 @@ journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
 
 `busy` is the number of runners with a job.
 
+On start, pumi first waits until `incus exec` reaches the Runner VM and GitHub gives the App an installation token, as
+right after the host boots, while the VM and its agent are starting or the name lookups do not work yet. It logs
+`"msg":"waiting"` at INFO with what it waits for, and `"msg":"ready"` once it is. It does not start a stopped VM. A
+failure that waiting does not cure, such as GitHub refusing the App (401), stops it at once; after 5 minutes it stops
+with an error, and systemd starts it again. The pull of the runner image that follows is tried again the same way, as
+the network inside the VM may come up after its agent.
+
 - [Updating pumi](#updating-pumi)
 - [Renewing the App key](#renewing-the-app-key)
 - [Adding and removing targets](#adding-and-removing-targets)

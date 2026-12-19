@@ -34,6 +34,7 @@ type managerRuntime interface {
 	Runtime
 	RemoveAll(ctx context.Context) ([]string, error)
 	Pull(ctx context.Context, image string) error
+	Ready(ctx context.Context) error
 }
 
 type managerStore interface {
@@ -89,13 +90,22 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 	}
 
+	app, err := github.NewApp(m.cfg.GitHubApp.ClientID, m.cfg.GitHubApp.InstallationID, key, "", "pumi/"+m.version)
+	if err != nil {
+		return err
+	}
+	// Right after the host starts, the Runner VM and the name lookups may not be ready yet: wait for them, so that pumi
+	// does not exit and get restarted by systemd.
+	if err := waitReady(ctx, m.log.With("phase", "start"), defaultReadyWait, []readyCheck{
+		vmReadyCheck(m.cfg.Incus.Instance, m.rt.Ready),
+		gitHubReadyCheck(app.Ready),
+	}); err != nil {
+		return fmt.Errorf("wait for the start: %w", err)
+	}
+
 	var inst Installation
 	var auto []config.Target
 	if m.cfg.AutoTargets.Enabled {
-		app, err := github.NewApp(m.cfg.GitHubApp.ClientID, m.cfg.GitHubApp.InstallationID, key, "", "pumi/"+m.version)
-		if err != nil {
-			return err
-		}
 		inst = app
 		auto, err = autoTargets(ctx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
 		if err != nil {
@@ -110,7 +120,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 
 	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
-	if err := m.rt.Pull(ctx, m.cfg.Runner.Image); err != nil {
+	if err := waitReady(ctx, m.log.With("phase", "start"), defaultReadyWait, []readyCheck{pullCheck(m.cfg.Runner.Image, m.rt.Pull)}); err != nil {
 		return fmt.Errorf("pull runner image: %w", err)
 	}
 

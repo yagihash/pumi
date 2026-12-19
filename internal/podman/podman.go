@@ -174,3 +174,9 @@ func (r *Runtime) Pull(ctx context.Context, image string) error {
 	_, err := r.podman(ctx, nil, "pull", "--quiet", image)
 	return err
 }
+
+// Ready runs true in the Runner VM: it fails until incus exec reaches the VM, as while the VM or its agent is starting.
+func (r *Runtime) Ready(ctx context.Context) error {
+	_, err := r.run(ctx, nil, r.incus, "exec", r.instance, "--force-noninteractive", "--", "true")
+	return err
+}
