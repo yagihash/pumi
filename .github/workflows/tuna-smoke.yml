@@ -1,6 +1,6 @@
 name: tuna-smoke
 
-# A smoke test of the tuna-test runner scale set (pumi on tuna). Runs only on a push to a tuna-test/** branch.
+# A smoke test of the pumi-small runner scale set (pumi on tuna). Runs only on a push to a tuna-test/** branch.
 on:
   push:
     branches: ["tuna-test/**"]
@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   hello:
-    runs-on: tuna-test
+    runs-on: pumi-small
     timeout-minutes: 5
     steps:
       - name: Where am I
