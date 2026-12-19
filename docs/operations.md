@@ -238,7 +238,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pumi-vm-rebuild.timer
 ```
 
-To rebuild now (it stops pumi while it swaps the VMs, which cuts off running jobs, and returns when done):
+To rebuild now (it stops pumi while it swaps the VMs, which waits for running jobs up to `drain_timeout_seconds`, and returns when done):
 
 ```sh
 sudo systemctl start pumi-vm-rebuild.service
