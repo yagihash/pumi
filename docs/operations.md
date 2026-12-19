@@ -28,6 +28,7 @@ journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
 - [Renewing the App key](#renewing-the-app-key)
 - [Adding and removing targets](#adding-and-removing-targets)
 - [Rebuilding the Runner VM](#rebuilding-the-runner-vm)
+- [Switching the runner image](#switching-the-runner-image)
 - [Falling back to hosted runners](#falling-back-to-hosted-runners)
 - [Checks at a glance](#checks-at-a-glance)
 
@@ -262,6 +263,53 @@ If it failed:
 - `pumi-runner has been rebuilt and pumi started, but pumi-runner-old could not be deleted`: delete it,
   `sudo incus delete --force pumi-runner-old`.
 
+## Switching the runner image
+
+`ghcr.io/yagihash/pumi-runner` is the official runner image with basic commands added (see the
+[README](../README.md#runner-image)); `.github/workflows/runner-image.yml` pushes it from main and attests it.
+
+### Once, after the first push
+
+GHCR makes a new package private, and the Runner VM would then need a token to pull it. Make it public: GitHub → the
+profile → Packages → `pumi-runner` → Package settings → Danger Zone → Change visibility → Public. The `podman pull` in the
+Runner VM below (with no login) shows that it worked.
+
+### Checking the image's provenance
+
+The workflow attests each digest it pushes, and pushes the attestation to the registry beside the image. The digest is in
+the summary of the workflow's run; the one the Runner VM has is
+
+```sh
+sudo incus exec pumi-runner -- podman image inspect --format '{{.Digest}}' ghcr.io/yagihash/pumi-runner:latest
+```
+
+To check it (on any machine with `gh`):
+
+```sh
+DIGEST=sha256:...   # the digest above
+gh attestation verify "oci://ghcr.io/yagihash/pumi-runner@${DIGEST}" --repo yagihash/pumi \
+  --signer-workflow yagihash/pumi/.github/workflows/runner-image.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+It reads the attestation from GitHub's API; `--bundle-from-oci` reads the one in the registry instead.
+
+### Using it on the host
+
+Change `runner.image` and restart pumi (this cuts off running jobs; see above):
+
+```sh
+sudo incus exec pumi-runner -- podman pull ghcr.io/yagihash/pumi-runner:latest   # fails while the package is private
+sudo cp -p /etc/pumi/config.json /etc/pumi/config.json.prev
+sudoedit /etc/pumi/config.json   # "runner": {"image": "ghcr.io/yagihash/pumi-runner:latest", ...}
+sudo /usr/local/bin/pumi -config /etc/pumi/config.json -check && sudo systemctl restart pumi
+journalctl -u pumi -o cat -n 50
+```
+
+Set `IMAGE=ghcr.io/yagihash/pumi-runner:latest` in `/etc/pumi/vm-rebuild.env` too, so that the weekly rebuild of the VM
+pulls the same image. pumi pulls `latest` again every `image_refresh_hours`, so new builds reach the runners without a
+restart. To go back, put `config.json.prev` back (and `IMAGE` in `vm-rebuild.env`), check and restart.
+
 ## Falling back to hosted runners
 
 If the host or pumi is down, jobs on pumi's scale sets wait in the queue (up to 24 hours) instead of failing. Workflows
@@ -296,6 +344,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
 | Is the VM up? | `sudo incus list pumi-runner` |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
+| The runner image in use | `sudo incus exec pumi-runner -- podman images` and `runner.image` of the configuration |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
 | GitHub's view | the repository's Settings → Actions → Runners: the scale sets and their runners, and the jobs waiting for them |
 | How long jobs waited | `scripts/job-times.sh -R owner/name -l pumi-small -l ubuntu-latest -s 2026-12-01` |
