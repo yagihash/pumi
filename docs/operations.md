@@ -334,6 +334,10 @@ Set `IMAGE=ghcr.io/yagihash/pumi-runner:latest` in `/etc/pumi/vm-rebuild.env` to
 pulls the same image. pumi pulls `latest` again every `image_refresh_hours`, so new builds reach the runners without a
 restart. To go back, put `config.json.prev` back (and `IMAGE` in `vm-rebuild.env`), check and restart.
 
+pumi's own CI (`.github/workflows/ci.yml`) counts on `gh` and `shellcheck` in this image on `pumi-small`. Before going
+back to the official image, which has neither, delete `PUMI_SMALL_RUNNER` (`gh variable delete PUMI_SMALL_RUNNER -R
+yagihash/pumi`) so that those jobs run on hosted runners, as in [Falling back to hosted runners](#falling-back-to-hosted-runners).
+
 ## Falling back to hosted runners
 
 If the host or pumi is down, jobs on pumi's scale sets wait in the queue (up to 24 hours) instead of failing. Workflows
