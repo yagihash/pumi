@@ -28,6 +28,7 @@ journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
 - [Renewing the App key](#renewing-the-app-key)
 - [Adding and removing targets](#adding-and-removing-targets)
 - [Rebuilding the Runner VM](#rebuilding-the-runner-vm)
+- [Runner logs in the VM](#runner-logs-in-the-vm)
 - [Falling back to hosted runners](#falling-back-to-hosted-runners)
 - [Checks at a glance](#checks-at-a-glance)
 
@@ -262,6 +263,29 @@ If it failed:
 - `pumi-runner has been rebuilt and pumi started, but pumi-runner-old could not be deleted`: delete it,
   `sudo incus delete --force pumi-runner-old`.
 
+## Runner logs in the VM
+
+The runner image prints the runner's diagnostic log to stdout too (`ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT`), and podman
+sends the output of each container to the journal of the Runner VM. So the VM's journal holds, for each job, the
+diagnostic log of its runner, with the payloads of the job's events (for example the body of a pull request). It tells
+why a runner failed, for example one that crashed while it prepared a job.
+
+`provision.sh` keeps the journal on disk for 7 days (`/etc/systemd/journald.conf.d/50-pumi.conf` in the VM:
+`Storage=persistent`, `MaxRetentionSec=7day` in files of one day, and at most 2G). A
+[rebuild](#rebuilding-the-runner-vm) deletes the old VM with its journal, so the logs from before the last rebuild are
+gone too.
+
+To read the log of a runner (the name of its container, `<scale_set>-<ID>-<random>`; `podman ps -a` lists those still
+there, and pumi's journal logs `runner started` with the name):
+
+```sh
+sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name>
+sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name> --since '2026-12-20 03:00'
+sudo incus exec pumi-runner -- journalctl --disk-usage
+```
+
+The VM's clock is in UTC: give `--since` and `--until` in UTC, and read the times shown as UTC.
+
 ## Falling back to hosted runners
 
 If the host or pumi is down, jobs on pumi's scale sets wait in the queue (up to 24 hours) instead of failing. Workflows
@@ -294,6 +318,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Does the key decrypt? | `sudo systemd-creds decrypt --name=github-app-key /etc/credstore.encrypted/pumi-github-app-key - >/dev/null && echo OK` |
 | Is the configuration valid? | `sudo /usr/local/bin/pumi -config /etc/pumi/config.json -check` |
 | Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
+| A runner's own log | `sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name>` (kept 7 days; see [Runner logs in the VM](#runner-logs-in-the-vm)) |
 | Is the VM up? | `sudo incus list pumi-runner` |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
