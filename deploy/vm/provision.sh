@@ -74,8 +74,22 @@ nft -c -f /etc/nftables.conf
 systemctl enable nftables
 systemctl restart nftables
 
+# The runner image prints its diagnostic log to stdout, and podman sends it to the journal, with the payloads of the
+# jobs' events. Keep it on disk for 7 days for debugging, no longer. MaxRetentionSec removes whole files, so a file holds
+# one day; SystemMaxUse (which applies to persistent storage only) keeps 7 days from filling the disk.
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/50-pumi.conf <<'EOF'
+[Journal]
+Storage=persistent
+MaxRetentionSec=7day
+MaxFileSec=1day
+SystemMaxUse=2G
+EOF
+systemctl restart systemd-journald
+
 podman pull --quiet "$IMAGE" >/dev/null
 
 echo "== check"
 podman info --format 'network={{.Host.NetworkBackend}} runtime={{.Host.OCIRuntime.Name}} storage={{.Store.GraphDriverName}} seccomp={{.Host.Security.SECCOMPEnabled}} apparmor={{.Host.Security.AppArmorEnabled}}'
 nft list tables
+journalctl --disk-usage
