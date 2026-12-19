@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/actions/scaleset/listener"
 
+	"github.com/yagihash/pumi/internal/attest"
 	"github.com/yagihash/pumi/internal/config"
 	"github.com/yagihash/pumi/internal/github"
 	"github.com/yagihash/pumi/internal/podman"
@@ -32,8 +34,8 @@ const (
 
 type managerRuntime interface {
 	Runtime
+	imageRuntime
 	RemoveAll(ctx context.Context) ([]string, error)
-	Pull(ctx context.Context, image string) error
 	Ready(ctx context.Context) error
 }
 
@@ -53,9 +55,19 @@ type Manager struct {
 
 	key     string
 	targets *targetSet
+	images  *runnerImage
 
 	mu      sync.Mutex
 	clients map[string]*scaleset.Client // by lower-case repository
+
+	ready *readyWait // how to wait on start; nil is defaultReadyWait
+}
+
+func (m *Manager) readyWait() readyWait {
+	if m.ready != nil {
+		return *m.ready
+	}
+	return defaultReadyWait
 }
 
 func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*Manager, error) {
@@ -90,18 +102,30 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 	}
 
+	// The App is needed for the wait below whether or not auto_targets or runner.verify use it.
 	app, err := github.NewApp(m.cfg.GitHubApp.ClientID, m.cfg.GitHubApp.InstallationID, key, "", "pumi/"+m.version)
 	if err != nil {
 		return err
 	}
 	// Right after the host starts, the Runner VM and the name lookups may not be ready yet: wait for them, so that pumi
 	// does not exit and get restarted by systemd.
-	if err := waitReady(ctx, m.log.With("phase", "start"), defaultReadyWait, []readyCheck{
+	if err := waitReady(ctx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{
 		vmReadyCheck(m.cfg.Incus.Instance, m.rt.Ready),
 		gitHubReadyCheck(app.Ready),
 	}); err != nil {
 		return fmt.Errorf("wait for the start: %w", err)
 	}
+
+	var verifier Verifier
+	if v := m.cfg.Runner.Verify; v != nil {
+		verifier = &attest.GH{
+			Command: v.Command,
+			Dir:     filepath.Join(m.cfg.StateDir, "gh"),
+			Policy:  attest.Policy{Repository: v.Repository, SignerWorkflow: v.SignerWorkflow, SourceRef: v.SourceRef},
+			Token:   app.MetadataToken,
+		}
+	}
+	m.images = newRunnerImage(m.cfg.Runner.Image, m.rt, verifier, m.log.With("phase", "image"))
 
 	var inst Installation
 	var auto []config.Target
@@ -119,9 +143,8 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 	}
 
-	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image)
-	if err := waitReady(ctx, m.log.With("phase", "start"), defaultReadyWait, []readyCheck{pullCheck(m.cfg.Runner.Image, m.rt.Pull)}); err != nil {
-		return fmt.Errorf("pull runner image: %w", err)
+	if err := m.pullImage(ctx); err != nil {
+		return err
 	}
 
 	if err := m.sweep(ctx, m.registrationClients()); err != nil {
@@ -217,10 +240,11 @@ func (m *Manager) prepare(ctx context.Context, t config.Target) (*targetRun, err
 	}
 	log := targetLogger(m.log, t, ss.ID)
 	log.Info("scale set ready", "labels", labelNames(ss.Labels))
-	return &targetRun{
-		t: t, client: c, scaleSet: ss, log: log,
-		scaler: NewScaler(t, m.cfg.Runner, ss.ID, c, m.rt, m.store, m.cap, log),
-	}, nil
+	sc := NewScaler(t, m.cfg.Runner, ss.ID, c, m.rt, m.store, m.cap, log)
+	if m.images != nil {
+		sc.images = m.images
+	}
+	return &targetRun{t: t, client: c, scaleSet: ss, log: log, scaler: sc}, nil
 }
 
 // serve implements targetHooks.
@@ -442,23 +466,41 @@ func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 	}
 }
 
-func (m *Manager) refreshImage(ctx context.Context) {
-	if m.cfg.Runner.ImageRefreshHours == 0 {
-		return
+// pullImage pulls the runner image at the start. Without runner.verify, pumi cannot start runners when the pull fails,
+// and stops. With it, pumi serves the targets without runners until refreshImage verifies an image.
+func (m *Manager) pullImage(ctx context.Context) error {
+	m.log.Info("pulling runner image", "image", m.cfg.Runner.Image, "verify", m.cfg.Runner.Verify != nil)
+	// incus exec may reach the VM before the network inside it works: try the pull again until it works, then refresh
+	// (pull again, which only checks the registry, and verify).
+	err := waitReady(ctx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{pullCheck(m.cfg.Runner.Image, m.rt.Pull)})
+	if err == nil {
+		err = m.images.refresh(ctx)
 	}
-	t := time.NewTicker(time.Duration(m.cfg.Runner.ImageRefreshHours) * time.Hour)
-	defer t.Stop()
+	if err == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if m.images.verifier == nil {
+		return fmt.Errorf("pull runner image: %w", err)
+	}
+	m.images.logFailure(err)
+	return nil
+}
+
+func (m *Manager) refreshImage(ctx context.Context) {
+	every := time.Duration(m.cfg.Runner.ImageRefreshHours) * time.Hour
 	for {
+		wait := m.images.next(every)
+		if wait <= 0 {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(wait):
 		}
-		if err := m.rt.Pull(ctx, m.cfg.Runner.Image); err != nil {
-			m.log.Warn("refresh runner image", "error", err)
-			continue
+		if err := m.images.refresh(ctx); err != nil && ctx.Err() == nil {
+			m.images.logFailure(err)
 		}
-		m.log.Info("runner image refreshed", "image", m.cfg.Runner.Image)
 	}
 }
 

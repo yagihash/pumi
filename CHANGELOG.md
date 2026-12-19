@@ -1,5 +1,20 @@
 # Changelog
 
+## [v0.4.0](https://github.com/yagihash/pumi/compare/v0.3.0...v0.4.0) - 2026-12-19
+
+### Features
+- Publish a runner image with basic commands as ghcr.io/yagihash/pumi-runner by @yagihash in https://github.com/yagihash/pumi/pull/22
+- Verify the runner image's build provenance and run runners by digest by @yagihash in https://github.com/yagihash/pumi/pull/27
+### Bug Fixes
+- Wait for the runner of a completed job to exit before removing it by @yagihash in https://github.com/yagihash/pumi/pull/23
+- VM: use an AppArmor profile that lets signals through in runner containers by @yagihash in https://github.com/yagihash/pumi/pull/28
+### Other changes
+- Remove cicd-sensor/cicd-sensor-action by @yagihash in https://github.com/yagihash/pumi/pull/19
+- Let light CI jobs run on pumi-small with a repository variable by @yagihash in https://github.com/yagihash/pumi/pull/21
+- Drop the pumi- prefix from runner names by @yagihash in https://github.com/yagihash/pumi/pull/24
+- Keep the Runner VM's journal (runner diagnostic logs) for 7 days by @yagihash in https://github.com/yagihash/pumi/pull/25
+- Remove the install-gh and install-shellcheck actions from CI by @yagihash in https://github.com/yagihash/pumi/pull/26
+
 ## [v0.3.0](https://github.com/yagihash/pumi/compare/v0.2.0...v0.3.0) - 2026-12-19
 
 ### Features

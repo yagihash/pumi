@@ -1,14 +1,11 @@
 package pool
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os/exec"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,29 +14,6 @@ import (
 )
 
 var fastReadyWait = readyWait{timeout: 5 * time.Second, attemptTimeout: time.Second, minInterval: time.Millisecond, maxInterval: 5 * time.Millisecond}
-
-// syncBuffer is a bytes.Buffer safe for the logger.
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
-
-func jsonLog() (*slog.Logger, *syncBuffer) {
-	b := &syncBuffer{}
-	return slog.New(slog.NewJSONHandler(b, nil)), b
-}
 
 // failing returns a check that fails n times with err and then succeeds.
 func failing(n int, err error) (func(context.Context) error, *atomic.Int32) {

@@ -40,6 +40,8 @@ type fakeGitHub struct {
 	repos    []Repository
 	policies map[string]string
 	tokens   atomic.Int32
+
+	metadataTokens atomic.Int32
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +57,16 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Permissions map[string]string `json:"permissions"`
 		}
-		if err := json.Unmarshal(b, &req); err != nil || len(req.Permissions) != 2 || req.Permissions["administration"] != "read" || req.Permissions["metadata"] != "read" {
+		if err := json.Unmarshal(b, &req); err != nil {
+			f.t.Errorf("token request %s: %v", b, err)
+		}
+		if len(req.Permissions) == 1 && req.Permissions["metadata"] == "read" {
+			n := f.metadataTokens.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"token":"meta-%d","expires_at":%q}`, n, time.Now().Add(time.Hour).Format(time.RFC3339))
+			return
+		}
+		if len(req.Permissions) != 2 || req.Permissions["administration"] != "read" || req.Permissions["metadata"] != "read" {
 			f.t.Errorf("token request asks for %s, want administration and metadata read", b)
 		}
 		n := f.tokens.Add(1)
@@ -233,5 +244,27 @@ func TestPermanent(t *testing.T) {
 	}
 	if Permanent(errors.New("dial tcp: lookup api.github.com: server misbehaving")) || Permanent(nil) {
 		t.Error("an error without a status is permanent")
+	}
+}
+
+func TestMetadataToken(t *testing.T) {
+	f := &fakeGitHub{}
+	a := newTestApp(t, f)
+	ctx := context.Background()
+	for range 2 {
+		tok, err := a.MetadataToken(ctx)
+		if err != nil || tok != "meta-1" {
+			t.Fatalf("token %q, %v", tok, err)
+		}
+	}
+	if n := f.metadataTokens.Load(); n != 1 {
+		t.Fatalf("made %d metadata tokens, want 1 (kept until it expires)", n)
+	}
+	// The token of the reads is a different one.
+	if _, err := a.Repositories(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.tokens.Load(); n != 1 {
+		t.Fatalf("made %d read tokens, want 1", n)
 	}
 }

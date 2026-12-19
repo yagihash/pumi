@@ -73,6 +73,23 @@ type Runner struct {
 	// ExitTimeoutSeconds is how long pumi waits, after a job completed, for its runner to exit by itself before it
 	// stops the container by force.
 	ExitTimeoutSeconds int `json:"exit_timeout_seconds"`
+	// Verify, when set, makes pumi verify the build provenance of the image it pulls, and start runners only from a
+	// digest it verified.
+	Verify *Verify `json:"verify,omitempty"`
+}
+
+// Verify is how pumi checks the build provenance (GitHub artifact attestation) of the runner image, with
+// gh attestation verify.
+type Verify struct {
+	// Repository is the owner/name of the repository whose workflow built the image (--repo).
+	Repository string `json:"repository"`
+	// SignerWorkflow is the workflow that signed the attestation, as owner/name/.github/workflows/<file>
+	// (--signer-workflow).
+	SignerWorkflow string `json:"signer_workflow"`
+	// SourceRef, if set, is the Git ref the image was built from, such as refs/heads/main (--source-ref).
+	SourceRef string `json:"source_ref"`
+	// Command is the gh command; "gh" (looked up in $PATH) by default.
+	Command string `json:"command"`
 }
 
 const (
@@ -99,6 +116,8 @@ func (t Target) key() string { return strings.ToLower(t.Repository) + "/" + t.Sc
 
 var (
 	repoRe     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
+	workflowRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$`)
+	refRe      = regexp.MustCompile(`^refs/(?:heads|tags)/[A-Za-z0-9._/-]+$`)
 	scaleSetRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 )
 
@@ -142,6 +161,9 @@ func (c *Config) defaults() {
 	}
 	if c.Runner.ExitTimeoutSeconds == 0 {
 		c.Runner.ExitTimeoutSeconds = DefaultExitTimeoutSeconds
+	}
+	if v := c.Runner.Verify; v != nil && v.Command == "" {
+		v.Command = "gh"
 	}
 	if c.AutoTargets.Enabled {
 		if c.AutoTargets.ScaleSet == "" {
@@ -187,6 +209,23 @@ func (c *Config) Validate() error {
 	}
 	if n := c.Runner.ExitTimeoutSeconds; n < 1 || n > maxExitTimeoutSeconds {
 		add("runner.exit_timeout_seconds must be between 1 and %d", maxExitTimeoutSeconds)
+	}
+	if v := c.Runner.Verify; v != nil {
+		if !repoRe.MatchString(v.Repository) {
+			add("runner.verify.repository must be owner/name: %q", v.Repository)
+		}
+		if !workflowRe.MatchString(v.SignerWorkflow) {
+			add("runner.verify.signer_workflow must be owner/name/.github/workflows/<file>.yml: %q", v.SignerWorkflow)
+		}
+		if v.SourceRef != "" && (!refRe.MatchString(v.SourceRef) || strings.Contains(v.SourceRef, "..")) {
+			add("runner.verify.source_ref must be refs/heads/<branch> or refs/tags/<tag>: %q", v.SourceRef)
+		}
+		if strings.HasPrefix(v.Command, "-") {
+			add("runner.verify.command must not start with '-': %q", v.Command)
+		}
+		if !qualifiedImage(c.Runner.Image) {
+			add("runner.image must name its registry (such as ghcr.io/owner/name:tag) when runner.verify is set: %q", c.Runner.Image)
+		}
 	}
 	for _, a := range c.Runner.ExtraPodmanArgs {
 		if !strings.HasPrefix(a, "-") {
@@ -284,6 +323,15 @@ func (c *Config) PrivateKey() (string, error) {
 		return "", errors.New("the App's private key is not in PEM format")
 	}
 	return string(b), nil
+}
+
+// qualifiedImage reports whether image starts with a registry: a host name with a dot or a port, or localhost.
+func qualifiedImage(image string) bool {
+	host, rest, ok := strings.Cut(image, "/")
+	if !ok || rest == "" || strings.ContainsAny(image, " \t\n") || strings.HasPrefix(image, "-") {
+		return false
+	}
+	return strings.ContainsAny(host, ".:") || host == "localhost"
 }
 
 // ValidRepository reports whether s is an owner/name a target may use.

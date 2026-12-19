@@ -45,12 +45,38 @@ func TestParseErrors(t *testing.T) {
 		"trailing data":   valid + "{}",
 		"negative exit":   strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"exit_timeout_seconds": -1}`, 1),
 		"long exit":       strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"exit_timeout_seconds": 3601}`, 1),
+		"verify repo":     strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "pumi", "signer_workflow": "o/r/.github/workflows/w.yml"}}`, 1),
+		"verify workflow": strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "o/r", "signer_workflow": "o/r/w.yml"}}`, 1),
+		"verify no flow":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "o/r"}}`, 1),
+		"verify ref":      strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "o/r", "signer_workflow": "o/r/.github/workflows/w.yml", "source_ref": "main"}}`, 1),
+		"verify ref dots": strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "o/r", "signer_workflow": "o/r/.github/workflows/w.yml", "source_ref": "refs/heads/../x"}}`, 1),
+		"verify unknown":  strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"verify": {"repository": "o/r", "signer_workflow": "o/r/.github/workflows/w.yml", "workflow": "x"}}`, 1),
+		"verify image":    strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"image": "pumi-runner:latest", "verify": {"repository": "o/r", "signer_workflow": "o/r/.github/workflows/w.yml"}}`, 1),
 		"idle over cap":   strings.Replace(strings.Replace(valid, `"max_runners": 4`, `"max_runners": 2`, 1), `"max_runners": 3}`, `"min_idle": 2, "max_runners": 3}`, 1),
 	}
 	for name, in := range cases {
 		if _, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: no error", name)
 		}
+	}
+}
+
+func TestParseVerify(t *testing.T) {
+	c, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Runner.Verify != nil {
+		t.Fatalf("verify set without the setting: %+v", c.Runner.Verify)
+	}
+	in := strings.Replace(valid, `"max_runners": 4`, `"max_runners": 4, "runner": {"image": "ghcr.io/yagihash/pumi-runner:latest", "verify": {"repository": "yagihash/pumi", "signer_workflow": "yagihash/pumi/.github/workflows/runner-image.yml", "source_ref": "refs/heads/main"}}`, 1)
+	c, err = Parse([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := c.Runner.Verify
+	if v == nil || v.Repository != "yagihash/pumi" || v.SignerWorkflow != "yagihash/pumi/.github/workflows/runner-image.yml" || v.SourceRef != "refs/heads/main" || v.Command != "gh" {
+		t.Fatalf("verify = %+v", v)
 	}
 }
 

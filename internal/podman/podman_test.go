@@ -171,3 +171,36 @@ func TestReady(t *testing.T) {
 		t.Fatalf("calls = %+v, want incus %v", *calls, want)
 	}
 }
+
+func TestDigests(t *testing.T) {
+	a, b, c := "sha256:"+strings.Repeat("aa", 32), "sha256:"+strings.Repeat("bb", 32), "sha256:"+strings.Repeat("cc", 32)
+	r, calls := fake(a + "\nghcr.io/o/i@" + a + "\nghcr.io/o/i@" + b + "\nghcr.io/o/other@" + c + "\n")
+	got, err := r.Digests(context.Background(), "ghcr.io/o/i:latest", "ghcr.io/o/i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{a, b}) {
+		t.Fatalf("Digests = %q", got)
+	}
+	want := []string{"exec", "vm", "--force-noninteractive", "--", "podman", "image", "inspect", "--format", "{{.Digest}}{{range .RepoDigests}}\n{{.}}{{end}}", "ghcr.io/o/i:latest"}
+	if !slices.Equal((*calls)[0].args, want) {
+		t.Fatalf("args = %q", (*calls)[0].args)
+	}
+	for _, out := range []string{"", "<none>", "sha256:abc", "\nghcr.io/o/i@" + a} {
+		r, _ := fake(out)
+		if _, err := r.Digests(context.Background(), "i", "i"); err == nil {
+			t.Errorf("Digests accepted %q", out)
+		}
+	}
+}
+
+func TestTag(t *testing.T) {
+	r, calls := fake("")
+	if err := r.Tag(context.Background(), "ghcr.io/o/i@sha256:x", "ghcr.io/o/i:pumi-verified"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"exec", "vm", "--force-noninteractive", "--", "podman", "tag", "ghcr.io/o/i@sha256:x", "ghcr.io/o/i:pumi-verified"}
+	if !slices.Equal((*calls)[0].args, want) {
+		t.Fatalf("args = %q", (*calls)[0].args)
+	}
+}

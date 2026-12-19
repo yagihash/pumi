@@ -56,12 +56,20 @@ type fakeRuntime struct {
 	removeCalls int
 	removed     []string
 	pulled      []string
+	// images holds the image each container started from.
+	images map[string]string
+	// digest is the digest of the image a pull brings; pullErr and digestErr make Pull and Digest fail.
+	digest      string
+	moreDigests []string
+	pullErr     error
+	digestErr   error
+	tagged      [][2]string
 	// wait, if set, decides how a runner exits. By default, it exits at once.
 	wait func(ctx context.Context, name string) (bool, error)
 }
 
 func newFakeRuntime() *fakeRuntime {
-	return &fakeRuntime{containers: map[string]bool{}, targets: map[string]string{}}
+	return &fakeRuntime{containers: map[string]bool{}, targets: map[string]string{}, images: map[string]string{}}
 }
 
 func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
@@ -72,6 +80,7 @@ func (f *fakeRuntime) Start(_ context.Context, s podman.Spec) error {
 	}
 	f.containers[s.Name] = true
 	f.targets[s.Name] = s.Target
+	f.images[s.Name] = s.Image
 	return nil
 }
 
@@ -140,6 +149,22 @@ func (f *fakeRuntime) Pull(_ context.Context, image string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pulled = append(f.pulled, image)
+	return f.pullErr
+}
+
+func (f *fakeRuntime) Digests(_ context.Context, _, _ string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.digestErr != nil {
+		return nil, f.digestErr
+	}
+	return append([]string{f.digest}, f.moreDigests...), nil
+}
+
+func (f *fakeRuntime) Tag(_ context.Context, image, tag string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tagged = append(f.tagged, [2]string{image, tag})
 	return nil
 }
 
