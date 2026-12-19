@@ -27,6 +27,11 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
   containers away from the VM itself, from every non-public address, and from each other (a `bridge` table drops frames
   between two ports of podman's bridge). [`deploy/vm/check-isolation.sh`](deploy/vm/check-isolation.sh) checks this in
   the VM, and CI runs it on a hosted runner.
+- AppArmor: `provision.sh` makes podman start containers with a profile of pumi's own, `pumi-runner`: podman's default
+  profile with signal and ptrace rules for stacked labels added, and nothing else loosened. On Ubuntu 26.04 a container's
+  label is stacked with crun's (`crun//&pumi-runner`), and podman's default profile then denies every signal inside the
+  container, which makes the .NET runner crash now and then. Why, and when it could go:
+  [AppArmor profile of the runners](docs/operations.md#apparmor-profile-of-the-runners).
 - The GitHub App key is on the host only, sealed with the TPM2 (`systemd-creds`), and given to pumi alone by systemd.
 - pumi listens on nothing.
 
