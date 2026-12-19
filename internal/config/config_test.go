@@ -100,3 +100,20 @@ func TestPrivateKeyFromCredential(t *testing.T) {
 		t.Fatal("no error without $CREDENTIALS_DIRECTORY")
 	}
 }
+
+func TestHasTarget(t *testing.T) {
+	c := &Config{Targets: []Target{{Repository: "yagihash/pumi", ScaleSet: "tuna-test"}}}
+	for _, tt := range []struct {
+		repo, scaleSet string
+		want           bool
+	}{
+		{"yagihash/pumi", "tuna-test", true},
+		{"YAGIHASH/PUMI", "tuna-test", true},
+		{"yagihash/pumi", "tuna", false},
+		{"yagihash/rivus", "tuna-test", false},
+	} {
+		if got := c.HasTarget(tt.repo, tt.scaleSet); got != tt.want {
+			t.Errorf("HasTarget(%q, %q) = %v, want %v", tt.repo, tt.scaleSet, got, tt.want)
+		}
+	}
+}

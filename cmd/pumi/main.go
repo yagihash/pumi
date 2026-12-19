@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -19,27 +20,64 @@ var (
 	commit  = ""
 )
 
+const usage = `usage:
+  pumi [-config path] [-check] [-debug] [-version]
+  pumi delete-scale-set [-config path] -repository owner/name -scale-set name [-force] [-debug]
+`
+
 func main() {
-	os.Exit(run())
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run() int {
-	configPath := flag.String("config", "/etc/pumi/config.json", "path of the configuration file")
-	check := flag.Bool("check", false, "validate the configuration and exit")
-	debug := flag.Bool("debug", false, "log at debug level")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "delete-scale-set" {
+		return runDeleteScaleSet(args[1:], stdout, stderr)
+	}
+	return runServe(args, stdout, stderr)
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprint(stderr, usage)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func newLogger(stderr io.Writer, debug bool) *slog.Logger {
+	level := slog.LevelInfo
+	if debug {
+		level = slog.LevelDebug
+	}
+	return slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
+}
+
+func runServe(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("pumi", stderr)
+	configPath := fs.String("config", "/etc/pumi/config.json", "path of the configuration file")
+	check := fs.Bool("check", false, "validate the configuration and exit")
+	debug := fs.Bool("debug", false, "log at debug level")
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unknown command: %q\n", fs.Arg(0))
+		fs.Usage()
+		return 2
+	}
 
 	if *showVersion {
-		fmt.Println(version, commit)
+		fmt.Fprintln(stdout, version, commit)
 		return 0
 	}
 
-	level := slog.LevelInfo
-	if *debug {
-		level = slog.LevelDebug
-	}
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	log := newLogger(stderr, *debug)
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -47,7 +85,7 @@ func run() int {
 		return 2
 	}
 	if *check {
-		fmt.Println("configuration OK")
+		fmt.Fprintln(stdout, "configuration OK")
 		return 0
 	}
 
@@ -65,5 +103,54 @@ func run() int {
 		return 1
 	}
 	log.Info("pumi stopped")
+	return 0
+}
+
+func runDeleteScaleSet(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("pumi delete-scale-set", stderr)
+	configPath := fs.String("config", "/etc/pumi/config.json", "path of the configuration file")
+	repository := fs.String("repository", "", "owner/name of the repository of the scale set")
+	scaleSet := fs.String("scale-set", "", "name of the scale set to delete")
+	force := fs.Bool("force", false, "delete the scale set even if runners are registered to it")
+	debug := fs.Bool("debug", false, "log at debug level")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %q\n", fs.Args())
+		fs.Usage()
+		return 2
+	}
+
+	log := newLogger(stderr, *debug)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		log.Error("configuration", "path", *configPath, "error", err)
+		return 2
+	}
+	req := pool.DeleteRequest{Repository: *repository, ScaleSet: *scaleSet, Force: *force}
+	if err := req.Validate(cfg); err != nil {
+		log.Error("delete-scale-set", "error", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	d, err := pool.NewClientDeleter(cfg, req.Repository, version, commit, log)
+	if err != nil {
+		log.Error("delete-scale-set", "error", err)
+		return 1
+	}
+	ss, err := pool.DeleteScaleSet(ctx, d, req, log)
+	if err != nil {
+		log.Error("delete-scale-set", "repository", req.Repository, "scale_set", req.ScaleSet, "error", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "deleted scale set %s (id %d) of %s\n", ss.Name, ss.ID, req.Repository)
 	return 0
 }

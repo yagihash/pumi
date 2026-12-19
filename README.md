@@ -78,6 +78,22 @@ On start, pumi removes what an earlier run left behind (containers, and registra
 directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
 again. A restart of pumi therefore cuts off the jobs that were running.
 
+## Deleting a scale set
+
+pumi does not delete scale sets when it stops (jobs that come during a restart wait for it), so a target removed from the
+configuration leaves its scale set on GitHub. `pumi delete-scale-set` deletes one. It reads the App and the key as the service
+does, so run it once under systemd with the credential:
+
+```sh
+sudo systemd-run --pipe --wait --collect -p User=pumi -p Group=pumi \
+  -p LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key \
+  /usr/local/bin/pumi delete-scale-set -config /etc/pumi/config.json -repository yagihash/rivus -scale-set tuna-test
+```
+
+- The repository need not be a target. A scale set that is a target is refused: remove the target and restart pumi first.
+- A scale set that a listener holds (a message session) is refused.
+- A scale set with registered runners, or whose number of runners cannot be read, is refused without `-force`.
+
 ## Build
 
 ```sh
