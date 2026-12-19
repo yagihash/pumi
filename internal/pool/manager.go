@@ -477,18 +477,19 @@ func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
 		wg.Go(func() { all[i] = r.scaler.TakeStats() })
 	}
 	wg.Wait()
-	var idle, busy, assigned, denied int
+	var idle, busy, exiting, assigned, denied int
 	for i, r := range runs {
 		st := all[i]
 		idle += st.Idle
 		busy += st.Busy
+		exiting += st.Exiting
 		assigned += st.Assigned
 		denied += st.CapDenied
-		r.log.Info("stats", "idle", st.Idle, "busy", st.Busy, "assigned", st.Assigned, "want", st.Want,
+		r.log.Info("stats", "idle", st.Idle, "busy", st.Busy, "exiting", st.Exiting, "assigned", st.Assigned, "want", st.Want,
 			"max_runners", r.t.MaxRunners, "over_target_max", st.OverTargetMax,
 			"cap_denied", st.CapDenied, "cap_wait_ms", st.CapWait.Milliseconds())
 	}
-	log.Info("stats total", "idle", idle, "busy", busy, "assigned", assigned,
+	log.Info("stats total", "idle", idle, "busy", busy, "exiting", exiting, "assigned", assigned,
 		"shared_used", capacity.Used(), "shared_max", capacity.Max(), "cap_denied", denied)
 }
 

@@ -70,7 +70,15 @@ type Runner struct {
 	CPUs              string   `json:"cpus"`
 	PidsLimit         int      `json:"pids_limit"`
 	ExtraPodmanArgs   []string `json:"extra_podman_args"`
+	// ExitTimeoutSeconds is how long pumi waits, after a job completed, for its runner to exit by itself before it
+	// stops the container by force.
+	ExitTimeoutSeconds int `json:"exit_timeout_seconds"`
 }
+
+const (
+	DefaultExitTimeoutSeconds = 60
+	maxExitTimeoutSeconds     = 3600
+)
 
 type Target struct {
 	Repository string   `json:"repository"`
@@ -132,6 +140,9 @@ func (c *Config) defaults() {
 	if c.Runner.PidsLimit == 0 {
 		c.Runner.PidsLimit = 4096
 	}
+	if c.Runner.ExitTimeoutSeconds == 0 {
+		c.Runner.ExitTimeoutSeconds = DefaultExitTimeoutSeconds
+	}
 	if c.AutoTargets.Enabled {
 		if c.AutoTargets.ScaleSet == "" {
 			c.AutoTargets.ScaleSet = DefaultAutoScaleSet
@@ -173,6 +184,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Runner.PidsLimit < 0 {
 		add("runner.pids_limit must not be negative")
+	}
+	if n := c.Runner.ExitTimeoutSeconds; n < 1 || n > maxExitTimeoutSeconds {
+		add("runner.exit_timeout_seconds must be between 1 and %d", maxExitTimeoutSeconds)
 	}
 	for _, a := range c.Runner.ExtraPodmanArgs {
 		if !strings.HasPrefix(a, "-") {

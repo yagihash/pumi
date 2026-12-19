@@ -3,9 +3,11 @@ package podman
 import (
 	"context"
 	"io"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type call struct {
@@ -114,5 +116,47 @@ func TestRemoveNothing(t *testing.T) {
 	}
 	if len(*calls) != 0 {
 		t.Fatalf("commands ran: %v", *calls)
+	}
+}
+
+func TestWait(t *testing.T) {
+	exit := func(code string) error { return exec.Command("sh", "-c", "exit "+code).Run() }
+	cases := []struct {
+		name    string
+		err     error
+		exited  bool
+		wantErr bool
+	}{
+		{"exited", nil, true, false},
+		{"timed out", exit("124"), false, false},
+		{"failed", exit("125"), false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var args []string
+			r := &Runtime{incus: "incus", instance: "vm", run: func(_ context.Context, _ io.Reader, _ string, a ...string) ([]byte, error) {
+				args = a
+				return nil, tc.err
+			}}
+			exited, err := r.Wait(context.Background(), "pumi-a-1", 1500*time.Millisecond)
+			if exited != tc.exited || (err != nil) != tc.wantErr {
+				t.Fatalf("exited=%v err=%v", exited, err)
+			}
+			want := []string{"exec", "vm", "--force-noninteractive", "--", "timeout", "2", "podman", "wait", "--ignore", "pumi-a-1"}
+			if !slices.Equal(args, want) {
+				t.Fatalf("args = %q, want %q", args, want)
+			}
+		})
+	}
+}
+
+func TestWaitCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &Runtime{incus: "incus", instance: "vm", run: func(context.Context, io.Reader, string, ...string) ([]byte, error) {
+		return nil, exec.Command("sh", "-c", "exit 124").Run()
+	}}
+	if exited, err := r.Wait(ctx, "pumi-a-1", time.Minute); exited || err == nil {
+		t.Fatalf("exited=%v err=%v, want an error when the wait was canceled", exited, err)
 	}
 }

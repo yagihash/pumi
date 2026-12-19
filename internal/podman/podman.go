@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -120,6 +121,25 @@ func (r *Runtime) Remove(ctx context.Context, names ...string) error {
 	}
 	_, err := r.podman(ctx, nil, append([]string{"rm", "--force", "--ignore", "--time", "10"}, names...)...)
 	return err
+}
+
+// timedOut is the exit status of timeout(1) when the command did not end in time.
+const timedOut = 124
+
+// Wait waits up to timeout for the container name to exit, and reports whether it exited (or was already gone) in
+// time. timeout(1) bounds the wait inside the Runner VM too, so that a wait pumi gave up on does not stay there.
+func (r *Runtime) Wait(ctx context.Context, name string, timeout time.Duration) (bool, error) {
+	secs := max(1, int((timeout+time.Second-1)/time.Second))
+	_, err := r.run(ctx, nil, r.incus, "exec", r.instance, "--force-noninteractive", "--",
+		"timeout", strconv.Itoa(secs), "podman", "wait", "--ignore", name)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == timedOut && ctx.Err() == nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *Runtime) List(ctx context.Context, target string) ([]string, error) {

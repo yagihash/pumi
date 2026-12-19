@@ -47,6 +47,9 @@ func TestTakeStatsCountsTheSharedCap(t *testing.T) {
 	if err := s.Scale(ctx, done); err != nil {
 		t.Fatal(err)
 	}
+	// The runner of the job holds its slot until it exits; the next one starts after that.
+	s.drains.Wait()
+	s.Reconcile(ctx)
 	now = now.Add(time.Minute)
 	st = s.TakeStats()
 	want = Stats{Idle: 1, Want: 1, CapWait: 5 * time.Second}
