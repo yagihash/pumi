@@ -28,10 +28,11 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # No sudo in the image, not only no-new-privileges at run time: the base gives runner passwordless sudo (the sudo group
 # and NOPASSWD in /etc/sudoers), which would make a job root in its container if the image ran without that option.
-# Removed before the upgrade, so that the base's changed /etc/sudoers (a conffile) cannot stop it at a dpkg prompt; the
+# sudo refuses to be removed while root has no password (SUDO_FORCE_REMOVE): a job has no use for root. Removed before the
+# upgrade, so that the base's changed /etc/sudoers (a conffile) cannot stop it at a dpkg prompt; the
 # Dpkg options keep other conffiles the same way.
 RUN apt_opts=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold); \
-    apt-get purge -y sudo; \
+    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo; \
     rm -rf /etc/sudoers /etc/sudoers.d; \
     if id -nG runner | tr ' ' '\n' | grep -qx sudo; then gpasswd --delete runner sudo; fi; \
     apt-get update; \
