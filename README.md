@@ -76,7 +76,8 @@ containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repos
 
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
 directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
-again. A restart of pumi therefore cuts off the jobs that were running.
+again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
+minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
 
 ## Deleting a scale set
 

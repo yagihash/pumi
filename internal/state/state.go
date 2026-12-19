@@ -9,13 +9,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type Runner struct {
-	Name       string `json:"name"`
-	Repository string `json:"repository"`
-	ScaleSet   string `json:"scale_set"`
-	RunnerID   int    `json:"runner_id"`
+	Name       string    `json:"name"`
+	Repository string    `json:"repository"`
+	ScaleSet   string    `json:"scale_set"`
+	RunnerID   int       `json:"runner_id"`
+	CreatedAt  time.Time `json:"created_at,omitzero"`
 }
 
 type Store struct{ dir string }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -202,7 +203,7 @@ func (s *Scaler) startLocked(ctx context.Context) error {
 	if jit.Runner != nil {
 		id = jit.Runner.ID
 	}
-	if err := s.store.Put(state.Runner{Name: name, Repository: s.target.Repository, ScaleSet: s.target.ScaleSet, RunnerID: id}); err != nil {
+	if err := s.store.Put(state.Runner{Name: name, Repository: s.target.Repository, ScaleSet: s.target.ScaleSet, RunnerID: id, CreatedAt: s.now()}); err != nil {
 		cctx, cancel := cleanupContext(ctx)
 		defer cancel()
 		s.removeRegistration(cctx, name, id)
@@ -334,6 +335,17 @@ func (s *Scaler) Shutdown(ctx context.Context) {
 		}
 	}
 	s.log.Info("runners removed", "removed", len(names)-left, "left_for_next_start", left)
+}
+
+func (s *Scaler) owns(r state.Runner) bool {
+	return strings.EqualFold(r.Repository, s.target.Repository) && r.ScaleSet == s.target.ScaleSet
+}
+
+func (s *Scaler) tracks(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.runners[name]
+	return ok
 }
 
 func (s *Scaler) Counts() (idle, busy int) {
