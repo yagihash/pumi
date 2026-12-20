@@ -28,8 +28,11 @@ const (
 	reconcileInterval = 20 * time.Second
 	statsInterval     = time.Minute
 	shutdownTimeout   = 90 * time.Second
-	minBackoff        = 5 * time.Second
-	maxBackoff        = 5 * time.Minute
+	// drainedStopTimeout bounds the removal of the runners after a drain: TimeoutStopSec of the unit holds the drain and
+	// this.
+	drainedStopTimeout = 45 * time.Second
+	minBackoff         = 5 * time.Second
+	maxBackoff         = 5 * time.Minute
 )
 
 type managerRuntime interface {
@@ -79,12 +82,27 @@ func NewManager(cfg *config.Config, log *slog.Logger, version, commit string) (*
 	return m, nil
 }
 
-func (m *Manager) Run(ctx context.Context) error {
+// Run serves the targets until ctx is done or drain is closed. When ctx is done, pumi removes the runners at once. When
+// drain is closed, pumi takes no new jobs and waits up to drain_timeout_seconds for the running ones to finish before it
+// removes the runners; ctx being done during the wait cuts it short.
+func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	key, err := m.cfg.PrivateKey()
 	if err != nil {
 		return err
 	}
 	m.key = key
+
+	// loopCtx ends when ctx does or pumi drains. It bounds the start and the loops; the targets keep listening and
+	// reconciling on ctx while pumi drains, so that the runners of the jobs that finish are removed.
+	loopCtx, stopLoops := context.WithCancel(ctx)
+	defer stopLoops()
+	go func() {
+		select {
+		case <-drain:
+			stopLoops()
+		case <-loopCtx.Done():
+		}
+	}()
 
 	for _, t := range m.cfg.Targets {
 		if _, err := m.client(t.Repository); err != nil {
@@ -114,7 +132,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	var auto []config.Target
 	if m.cfg.AutoTargets.Enabled {
 		inst = app
-		auto, err = autoTargets(ctx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
+		auto, err = autoTargets(loopCtx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
 		if err != nil {
 			m.log.Error("list the auto targets; serving the targets of the configuration only until the next refresh", "error", err)
 		}
@@ -126,43 +144,64 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 	}
 
-	if err := m.pullImage(ctx); err != nil {
+	if err := m.pullImage(loopCtx); err != nil {
+		if loopCtx.Err() != nil {
+			m.log.Info("stopped while pulling the runner image")
+			return nil
+		}
 		return err
 	}
 
-	if err := m.sweep(ctx, m.registrationClients()); err != nil {
+	if err := m.sweep(loopCtx, m.registrationClients()); err != nil {
+		if loopCtx.Err() != nil {
+			m.log.Info("stopped while removing what an earlier run left")
+			return nil
+		}
 		return err
 	}
 
+	// Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
 	for _, t := range m.cfg.Targets {
+		if loopCtx.Err() != nil {
+			break
+		}
 		if err := m.targets.add(ctx, t); err != nil {
 			m.stopTargets(ctx)
 			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
 		}
 	}
 	if m.cfg.AutoTargets.Enabled {
-		m.applyTargets(ctx, auto)
+		m.applyTargets(ctx, loopCtx, auto)
 	}
 
 	var wg sync.WaitGroup
 	if m.cfg.AutoTargets.Enabled {
-		wg.Go(func() { m.removeExcluded(ctx) })
+		wg.Go(func() { m.removeExcluded(loopCtx) })
 	}
-	wg.Go(func() { m.refreshImage(ctx) })
-	wg.Go(func() { m.statsLoop(ctx) })
-	wg.Go(func() { m.retryLeftoversLoop(ctx) })
+	wg.Go(func() { m.refreshImage(loopCtx) })
+	wg.Go(func() { m.statsLoop(loopCtx) })
+	wg.Go(func() { m.retryLeftoversLoop(loopCtx) })
 	if inst != nil {
-		wg.Go(func() { m.refreshAutoTargets(ctx, inst) })
+		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst) })
 	}
 	wg.Wait()
 
-	m.stopTargets(ctx)
+	timeout := shutdownTimeout
+	if ctx.Err() == nil {
+		drainAll(ctx, m.targets.scalers(), time.Duration(m.cfg.DrainTimeoutSeconds)*time.Second, drainPoll, m.log)
+		timeout = drainedStopTimeout
+	}
+	m.stopTargetsWithin(ctx, timeout)
 	return nil
 }
 
 func (m *Manager) stopTargets(ctx context.Context) {
+	m.stopTargetsWithin(ctx, shutdownTimeout)
+}
+
+func (m *Manager) stopTargetsWithin(ctx context.Context, timeout time.Duration) {
 	m.log.Info("shutting down: removing runners")
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	m.targets.stopAll(sctx)
 }
@@ -249,33 +288,36 @@ func (m *Manager) retire(ctx context.Context, r *targetRun) {
 	r.log.Info("scale set deleted")
 }
 
-// applyTargets serves the targets of the configuration and auto.
-func (m *Manager) applyTargets(ctx context.Context, auto []config.Target) {
+// applyTargets serves the targets of the configuration and auto, until stop is done. The targets it starts are served
+// until ctx is done.
+func (m *Manager) applyTargets(ctx, stop context.Context, auto []config.Target) {
 	want := append(append([]config.Target{}, m.cfg.Targets...), auto...)
-	m.targets.apply(ctx, want)
+	m.targets.applyUntil(ctx, stop, want)
 	if n := m.targets.minIdle(); n > m.cfg.MaxRunners {
 		m.log.Warn("the min_idle of the targets add up to more than max_runners; some targets get fewer idle runners", "min_idle", n, "max_runners", m.cfg.MaxRunners)
 	}
 }
 
-func (m *Manager) refreshAutoTargets(ctx context.Context, inst Installation) {
+// refreshAutoTargets refreshes the auto targets until loopCtx is done. The targets it starts are served until ctx is
+// done.
+func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation) {
 	t := time.NewTicker(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
 	defer t.Stop()
 	log := m.log.With("phase", "auto_targets")
 	for {
 		select {
-		case <-ctx.Done():
+		case <-loopCtx.Done():
 			return
 		case <-t.C:
 		}
-		auto, err := autoTargets(ctx, m.cfg, inst, m.targets.has, log)
+		auto, err := autoTargets(loopCtx, m.cfg, inst, m.targets.has, log)
 		if err != nil {
-			if ctx.Err() == nil {
+			if loopCtx.Err() == nil {
 				log.Warn("list the auto targets; keeping the targets served", "error", err)
 			}
 			continue
 		}
-		m.applyTargets(ctx, auto)
+		m.applyTargets(ctx, loopCtx, auto)
 	}
 }
 
@@ -426,6 +468,8 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 	if err != nil {
 		return fmt.Errorf("listener: %w", err)
 	}
+	// While pumi drains, the listener tells GitHub that the scale set takes no jobs.
+	r.scaler.SetListener(l)
 	r.log.Info("listening for jobs")
 	err = l.Run(ctx, r.scaler)
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {

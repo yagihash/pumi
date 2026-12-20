@@ -21,7 +21,16 @@ type Config struct {
 	Targets     []Target    `json:"targets"`
 	AutoTargets AutoTargets `json:"auto_targets"`
 	StateDir    string      `json:"state_dir"`
+	// DrainTimeoutSeconds is how long pumi, told to stop (SIGTERM), waits for the jobs that are running to finish before it
+	// stops their runners. TimeoutStopSec of the unit must leave time beyond it to remove the runners.
+	DrainTimeoutSeconds int `json:"drain_timeout_seconds"`
 }
+
+const (
+	// DefaultDrainTimeoutSeconds fits in TimeoutStopSec=180s of deploy/pumi.service with the time to remove the runners.
+	DefaultDrainTimeoutSeconds = 120
+	maxDrainTimeoutSeconds     = 3600
+)
 
 // AutoTargets makes a target of every repository the App is installed on.
 type AutoTargets struct {
@@ -162,6 +171,9 @@ func (c *Config) defaults() {
 	if c.Runner.ExitTimeoutSeconds == 0 {
 		c.Runner.ExitTimeoutSeconds = DefaultExitTimeoutSeconds
 	}
+	if c.DrainTimeoutSeconds == 0 {
+		c.DrainTimeoutSeconds = DefaultDrainTimeoutSeconds
+	}
 	if v := c.Runner.Verify; v != nil && v.Command == "" {
 		v.Command = "gh"
 	}
@@ -234,6 +246,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxRunners <= 0 {
 		add("max_runners must be at least 1")
+	}
+	if n := c.DrainTimeoutSeconds; n < 1 || n > maxDrainTimeoutSeconds {
+		add("drain_timeout_seconds must be between 1 and %d", maxDrainTimeoutSeconds)
 	}
 	if !filepath.IsAbs(c.StateDir) {
 		add("state_dir must be an absolute path: %q", c.StateDir)

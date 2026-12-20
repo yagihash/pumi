@@ -59,6 +59,7 @@ jobs:
 | `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
 | `runner.verify` | Optional. pumi verifies the build provenance of each image it pulls, and starts runners only from a digest it verified (see [Verifying the runner image](#verifying-the-runner-image)): `repository` (owner/name that built the image), `signer_workflow` (owner/name/.github/workflows/<file>), `source_ref` (optional, such as `refs/heads/main`), `command` (gh, default `gh` in `$PATH`). Without it, runners start from `image` by its tag, unverified, as for the official image, which has no attestation. |
 | `max_runners` | The cap for all targets together: idle and busy containers. |
+| `drain_timeout_seconds` | How long pumi, when it stops, waits for the running jobs to finish (default 120; see [Stopping](#stopping)). |
 | `targets[]` | One scale set each: `repository`, `scale_set` (the name for `runs-on`), `labels` (more labels), `min_idle` (runners that wait for jobs), `max_runners`. |
 | `auto_targets` | A target for every repository the App is installed on (see below): `enabled`, `scale_set` (default `pumi-small`), `labels`, `min_idle` (default 0), `max_runners`, `exclude` (owner/name), `refresh_minutes` (default 10). |
 
@@ -119,8 +120,28 @@ the checks are in [`docs/operations.md`](docs/operations.md).
 
 On start, pumi removes what an earlier run left behind (containers, and registrations of runners recorded in its state
 directory), whatever naming an earlier version used. If it cannot remove the containers, it exits and systemd starts it
-again. A restart of pumi therefore cuts off the jobs that were running. While it runs, pumi retries every 10
-minutes to remove the registrations it failed to remove (records older than 5 minutes of runners it no longer tracks).
+again. While it runs, pumi retries every 10 minutes to remove the registrations it failed to remove (records older than 5
+minutes of runners it no longer tracks).
+
+### Stopping
+
+On SIGTERM (`systemctl stop` or `restart`, the shutdown of the host), pumi drains before it stops:
+
+1. It takes no new jobs: the listeners tell GitHub that the scale sets take none, and pumi acquires none. Jobs that come
+   meanwhile stay queued on GitHub, and the pumi that starts next takes them.
+2. It removes the idle runners (their registrations first; one that just got a job is kept, as a busy one).
+3. It waits for the busy runners to finish their jobs and exit, up to `drain_timeout_seconds` (default 120).
+4. It removes what is left, as it did before drains: a job still running after `drain_timeout_seconds` is cut off.
+
+SIGINT, or a second SIGTERM while pumi drains (`systemctl kill --kill-whom=main pumi`), makes it skip the rest of the
+drain and stop at once.
+`TimeoutStopSec=180s` of [`deploy/pumi.service`](deploy/pumi.service) holds the 120 s of the drain and up to 45 s to remove
+the runners; raise it when raising `drain_timeout_seconds`, or systemd kills pumi before the drain ends (the next start
+removes what it left).
+
+The journal tells how it went: `draining: taking no new jobs and waiting for the running ones to finish` with
+`waiting_runners`, a `draining` line each time that number goes down, and at the end `drain finished`, `drain timed out;
+stopping the runners left` or `drain interrupted; stopping the runners left now` (with `waited_ms`).
 
 ## Runner image
 
@@ -226,7 +247,7 @@ unattended-upgrades (03:30, and a reboot at 04:00).
 
 1. It builds `pumi-runner-next` beside the Runner VM and prepares it with `provision.sh`, while pumi goes on. If this fails,
    it deletes `pumi-runner-next` and leaves the Runner VM and pumi as they are.
-2. It stops pumi (jobs that are running are cut off), stops the Runner VM and renames it to `pumi-runner-old`, renames
+2. It stops pumi (which waits for the running jobs; see [Stopping](#stopping)), stops the Runner VM and renames it to `pumi-runner-old`, renames
    `pumi-runner-next` to `pumi-runner`, starts it and checks it again. If this fails, the old VM gets its name back and is
    started again, and so is pumi.
 3. It starts pumi (if it was running or is enabled) and deletes `pumi-runner-old`.

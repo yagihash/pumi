@@ -15,7 +15,7 @@
 #   SERVICE    pumi's systemd unit (pumi.service)
 #
 # 1. Build <INSTANCE>-next and provision it. If this fails, <INSTANCE>-next is deleted; the old VM and pumi are not touched.
-# 2. Stop <INSTANCE>-next and pumi (jobs that are running are cut off), stop the old VM and rename it to <INSTANCE>-old,
+# 2. Stop <INSTANCE>-next and pumi (it waits for the running jobs up to its drain_timeout_seconds), stop the old VM and rename it to <INSTANCE>-old,
 #    rename <INSTANCE>-next to <INSTANCE>, start it and check it again. If this fails, the old VM gets its name back and
 #    is started again, and so is pumi.
 # 3. Start pumi and delete <INSTANCE>-old.

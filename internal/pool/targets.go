@@ -90,12 +90,18 @@ func (s *targetSet) remove(ctx context.Context, key string) {
 // apply makes the targets served those of want: it starts the ones not served, and stops and retires the served ones
 // not in want. A target that fails to start is logged and left for the next apply.
 func (s *targetSet) apply(ctx context.Context, want []config.Target) {
+	s.applyUntil(ctx, ctx, want)
+}
+
+// applyUntil is apply that stops between targets once stop is done (pumi drains). The targets it starts are served until
+// ctx is done.
+func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) {
 	keep := make(map[string]bool, len(want))
 	for _, t := range want {
 		keep[targetKey(t)] = true
 	}
 	for _, key := range s.keys() {
-		if ctx.Err() != nil {
+		if stop.Err() != nil {
 			return
 		}
 		if !keep[key] {
@@ -105,7 +111,7 @@ func (s *targetSet) apply(ctx context.Context, want []config.Target) {
 		}
 	}
 	for _, t := range want {
-		if ctx.Err() != nil {
+		if stop.Err() != nil {
 			return
 		}
 		if s.has(targetKey(t)) {
