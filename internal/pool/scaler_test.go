@@ -571,3 +571,5 @@ func TestSweepFailsWhenContainersCannotBeRemoved(t *testing.T) {
 		t.Fatal("sweep succeeded although the containers left behind could not be listed")
 	}
 }
+
+func (f *fakeRuntime) Ready(context.Context) error { return nil }

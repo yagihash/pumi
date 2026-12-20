@@ -180,6 +180,73 @@ func TestRepositoriesChangedWhileListing(t *testing.T) {
 	}
 }
 
+func TestReady(t *testing.T) {
+	_, p := testKey(t)
+	var status atomic.Int32
+	status.Store(http.StatusCreated)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c := int(status.Load()); c != http.StatusCreated {
+			http.Error(w, "nope", c)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprintf(w, `{"token":"t","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer srv.Close()
+
+	a, err := NewApp("Iv23test", 42, p, srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status.Store(http.StatusUnauthorized)
+	if err := a.Ready(context.Background()); !Permanent(err) {
+		t.Fatalf("401: err = %v, want a permanent error", err)
+	}
+	status.Store(http.StatusServiceUnavailable)
+	if err := a.Ready(context.Background()); err == nil || Permanent(err) {
+		t.Fatalf("503: err = %v, want an error to try again", err)
+	}
+	status.Store(http.StatusCreated)
+	if err := a.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A server that cannot be reached is not permanent.
+	srv.Close()
+	b, err := NewApp("Iv23test", 42, p, srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Ready(context.Background()); err == nil || Permanent(err) {
+		t.Fatalf("closed server: err = %v, want an error to try again", err)
+	}
+}
+
+func TestPermanent(t *testing.T) {
+	for code, want := range map[int]bool{400: true, 401: true, 403: true, 404: true, 422: true, 408: false, 429: false, 500: false, 502: false, 503: false} {
+		err := fmt.Errorf("installation token: %w", &StatusError{StatusCode: code})
+		if got := Permanent(err); got != want {
+			t.Errorf("Permanent(%d) = %v, want %v", code, got, want)
+		}
+	}
+	for _, se := range []*StatusError{
+		{StatusCode: 403, Body: `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`},
+		{StatusCode: 403, Body: `{"message":"API rate limit exceeded for installation ID 1."}`},
+		{StatusCode: 401, Body: `{"message":"'Issued at' claim ('iat') must be an Integer representing a time in the past."}`},
+		{StatusCode: 401, Body: `{"message":"'Expiration time' claim ('exp') is too far in the future"}`},
+	} {
+		if Permanent(se) {
+			t.Errorf("Permanent(%d %s) = true, want false", se.StatusCode, se.Body)
+		}
+	}
+	if !Permanent(&StatusError{StatusCode: 401, Body: `{"message":"A JSON web token could not be decoded"}`}) {
+		t.Error("a JWT that cannot be decoded is not permanent")
+	}
+	if Permanent(errors.New("dial tcp: lookup api.github.com: server misbehaving")) || Permanent(nil) {
+		t.Error("an error without a status is permanent")
+	}
+}
+
 func TestMetadataToken(t *testing.T) {
 	f := &fakeGitHub{}
 	a := newTestApp(t, f)

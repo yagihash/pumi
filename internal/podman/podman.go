@@ -177,6 +177,12 @@ func (r *Runtime) Pull(ctx context.Context, image string) error {
 	return err
 }
 
+// Ready runs true in the Runner VM: it fails until incus exec reaches the VM, as while the VM or its agent is starting.
+func (r *Runtime) Ready(ctx context.Context) error {
+	_, err := r.run(ctx, nil, r.incus, "exec", r.instance, "--force-noninteractive", "--", "true")
+	return err
+}
+
 var digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // Digests returns the digests in the registry of the local image (sha256:<hex>): first the digest of the manifest it

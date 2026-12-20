@@ -267,10 +267,12 @@ func TestNoVerifiedImageAtStart(t *testing.T) {
 func TestPullFailsAtStartWithoutVerify(t *testing.T) {
 	rt := newFakeRuntime()
 	rt.pullErr = errors.New("registry down")
-	m := &Manager{cfg: &config.Config{Runner: config.Runner{Image: testImage}}, rt: rt, log: discardLog()}
+	w := fastReadyWait
+	w.timeout = 50 * time.Millisecond
+	m := &Manager{cfg: &config.Config{Runner: config.Runner{Image: testImage}}, rt: rt, log: discardLog(), ready: &w}
 	m.images = newRunnerImage(testImage, rt, nil, discardLog())
-	if err := m.pullImage(context.Background()); err == nil {
-		t.Fatal("no error")
+	if err := m.pullImage(context.Background()); err == nil || !strings.Contains(err.Error(), "registry down") {
+		t.Fatalf("err = %v, want the pull's error after the wait", err)
 	}
 }
 

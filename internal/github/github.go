@@ -252,3 +252,35 @@ func (a *App) ForkPRContributorApproval(ctx context.Context, repository string) 
 	}
 	return out.ApprovalPolicy, nil
 }
+
+// Ready gets an installation token: it fails until the API can be reached, and when the App cannot authenticate.
+func (a *App) Ready(ctx context.Context) error {
+	_, err := a.installationToken(ctx)
+	return err
+}
+
+// Permanent reports whether err is an answer of the API that trying again does not change, such as a failure to
+// authenticate (401) or an installation that is not found (404). Errors that reaching the API or waiting may cure are
+// not: a failed name lookup or connection, a timeout, a rate limit (429, or 403 that says so), a server error, and a
+// JWT refused for its time claims, as while the clock of a host that just booted is not yet synchronized.
+func Permanent(err error) bool {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	body := strings.ToLower(se.Body)
+	switch se.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	case http.StatusForbidden:
+		if strings.Contains(body, "rate limit") {
+			return false
+		}
+	case http.StatusUnauthorized:
+		// GitHub names the claim: "'Issued at' claim ('iat') must be ...", "'Expiration time' claim ('exp') is ...".
+		if strings.Contains(body, "('iat')") || strings.Contains(body, "('exp')") {
+			return false
+		}
+	}
+	return se.StatusCode >= 400 && se.StatusCode < 500
+}

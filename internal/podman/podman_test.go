@@ -161,6 +161,17 @@ func TestWaitCanceled(t *testing.T) {
 	}
 }
 
+func TestReady(t *testing.T) {
+	r, calls := fake("")
+	if err := r.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"exec", "vm", "--force-noninteractive", "--", "true"}
+	if len(*calls) != 1 || (*calls)[0].name != "incus" || !slices.Equal((*calls)[0].args, want) {
+		t.Fatalf("calls = %+v, want incus %v", *calls, want)
+	}
+}
+
 func TestDigests(t *testing.T) {
 	a, b, c := "sha256:"+strings.Repeat("aa", 32), "sha256:"+strings.Repeat("bb", 32), "sha256:"+strings.Repeat("cc", 32)
 	r, calls := fake(a + "\nghcr.io/o/i@" + a + "\nghcr.io/o/i@" + b + "\nghcr.io/o/other@" + c + "\n")
