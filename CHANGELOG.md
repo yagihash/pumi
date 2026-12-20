@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.5.0](https://github.com/yagihash/pumi/compare/v0.4.0...v0.5.0) - 2026-12-20
+
+### Features
+- Drain running jobs before stopping on SIGTERM by @yagihash in https://github.com/yagihash/pumi/pull/30
+### Bug Fixes
+- Wait for the Runner VM and GitHub to be ready on start by @yagihash in https://github.com/yagihash/pumi/pull/29
+
 ## [v0.4.0](https://github.com/yagihash/pumi/compare/v0.3.0...v0.4.0) - 2026-12-19
 
 ### Features
