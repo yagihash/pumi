@@ -188,9 +188,11 @@ and so on). The base's user (`runner`), working directory, environment and `/hom
 
 The workflow builds the image on pull requests and checks it with [`images/runner/test.sh`](images/runner/test.sh) (every
 command runs, the user is `runner`, there is no sudo with or without pumi's options, the configuration is the base's) without pushing it. On main (a
-push that changes `images/runner/` or the workflow, every Monday, or by hand) it pushes the image as `latest` and as
-`<runner version>-<date>.<run number>.<run attempt>` (for example `2.339.1-20261220.12.1`), which is never overwritten, and attests the
-digest. The weekly build brings in the updates of Ubuntu's packages (`apt-get upgrade`) and of gh.
+push that changes `images/runner/` or the workflow, every Monday, or by hand) it pushes the image as
+`<runner version>-<date>.<run number>.<run attempt>` (for example `2.339.1-20261220.12.1`), which is never overwritten,
+attests the digest, and then moves `latest` to it. `latest` moves only after the attestation is in the registry and
+verifies, so it never names an image that a pumi with `runner.verify` would refuse; when the attestation fails, `latest`
+stays on the image before. The weekly build brings in the updates of Ubuntu's packages (`apt-get upgrade`) and of gh.
 
 To add a command:
 

@@ -1,7 +1,8 @@
 name: runner-image
 
 # Builds the runner image (images/runner) and checks it. On main (a push that changes it, every week, or by hand) it is
-# pushed to ghcr.io/yagihash/pumi-runner and attested with build provenance; pull requests only build and check it.
+# pushed to ghcr.io/yagihash/pumi-runner and attested with build provenance, and latest moves to it once the attestation
+# verifies; pull requests only build and check it.
 
 on:
   pull_request:
@@ -116,7 +117,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Pushes the image built above; no code from the repository or the image runs here.
+  # Pushes the image built above under its own tag; no code from the repository or the image runs here.
   publish:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -146,17 +147,13 @@ jobs:
           skopeo copy --digestfile digest docker-archive:image.tar "docker://${REPOSITORY}:${TAG}"
           digest="$(cat digest)"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest: ${digest}"; exit 1; }
-          # latest points to the same manifest.
-          skopeo copy --preserve-digests "docker://${REPOSITORY}@${digest}" "docker://${REPOSITORY}:latest"
-          latest="$(skopeo inspect --format '{{.Digest}}' "docker://${REPOSITORY}:latest")"
-          [ "$latest" = "$digest" ] || { echo "::error::latest is ${latest}, not ${digest}"; exit 1; }
           skopeo logout ghcr.io
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           {
             echo "### ${REPOSITORY}:${TAG}"
             echo
             echo "- digest: \`${digest}\`"
-            echo "- tags: \`${TAG}\`, \`latest\`"
+            echo "- tag: \`${TAG}\` (\`latest\` moves to it in the job tag-latest, once its attestation verifies)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Attests the pushed digest with build provenance and pushes the attestation to the registry.
@@ -196,3 +193,33 @@ jobs:
           done
           echo "::error::the attestation of ${REPOSITORY}@${DIGEST} could not be verified"
           exit 1
+
+  # Moves latest to the image, now that its attestation is in the registry and verifies. A pumi with runner.verify uses
+  # no image it cannot verify: were latest moved with the push, one that pulls it before the attestation is there, or
+  # after the attestation failed, would start no runners (or stay on the image it verified before) until a later build.
+  # No code from the repository or the image runs here.
+  tag-latest:
+    needs: [publish, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Move latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest: ${DIGEST}"; exit 1; }
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # latest points to the same manifest, so the attestation of the digest is the one of latest.
+          skopeo copy --preserve-digests "docker://${REPOSITORY}@${DIGEST}" "docker://${REPOSITORY}:latest"
+          latest="$(skopeo inspect --format '{{.Digest}}' "docker://${REPOSITORY}:latest")"
+          [ "$latest" = "$DIGEST" ] || { echo "::error::latest is ${latest}, not ${DIGEST}"; exit 1; }
+          skopeo logout ghcr.io
+          {
+            echo "### ${REPOSITORY}:latest"
+            echo
+            echo "- digest: \`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
