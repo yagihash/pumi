@@ -148,9 +148,10 @@ func TestRefreshFollowsInstallation(t *testing.T) {
 		repos:    []github.Repository{{FullName: "o/a", Private: true}, {FullName: "o/pub"}},
 		policies: map[string]string{"o/pub": github.ApprovalAllExternalContributors},
 	}
+	approved := unread()
 	refresh := func() {
 		t.Helper()
-		auto, err := autoTargets(ctx, cfg, inst, s.has, discardLog())
+		auto, err := autoTargets(ctx, cfg, inst, approved, discardLog())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +183,7 @@ func TestRefreshFollowsInstallation(t *testing.T) {
 	inst.mu.Lock()
 	inst.listErr = errors.New("boom")
 	inst.mu.Unlock()
-	if _, err := autoTargets(ctx, cfg, inst, s.has, discardLog()); err == nil {
+	if _, err := autoTargets(ctx, cfg, inst, approved, discardLog()); err == nil {
 		t.Fatal("no error from a failed listing")
 	}
 	if len(s.keys()) != 2 {

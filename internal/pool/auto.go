@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/yagihash/pumi/internal/config"
 	"github.com/yagihash/pumi/internal/github"
@@ -16,16 +17,41 @@ type Installation interface {
 	ForkPRContributorApproval(ctx context.Context, repository string) (string, error)
 }
 
-// autoTargets returns the targets that cfg.AutoTargets makes of the repositories of inst. active tells whether a
-// target (by targetKey) is served now: a public repository whose approval policy cannot be read stays a target if it is
-// one, and does not become one if it is not. An error listing the repositories is returned as it is; the caller keeps
-// the targets it has.
-func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, active func(key string) bool, log *slog.Logger) ([]config.Target, error) {
+// approvalGrace is how long a public auto target is kept while its approval policy cannot be read, counted from the
+// last time pumi read it as the policy it requires: long enough for GitHub's API to fail for a while without the
+// target's jobs being cut off, and short enough that a policy loosened meanwhile does not go unnoticed for long.
+const approvalGrace = time.Hour
+
+// approvals remembers when the approval policy of each public auto target was last read as the one pumi requires. It is
+// what a target is kept on while its policy cannot be read. A repository pumi never read the policy of has no entry: a
+// private one (not checked) that was made public, or one that was not a target at the last refresh. It is used by one
+// refresh at a time.
+type approvals struct {
+	grace time.Duration
+	now   func() time.Time
+	read  map[string]time.Time // by targetKey
+}
+
+// newApprovals returns an empty memory for refreshes that come every refresh. A refresh that comes less often than
+// approvalGrace still lets one failed reading pass.
+func newApprovals(refresh time.Duration) *approvals {
+	return &approvals{grace: max(approvalGrace, refresh+refresh/2), now: time.Now, read: map[string]time.Time{}}
+}
+
+// autoTargets returns the targets that cfg.AutoTargets makes of the repositories of inst. A public repository is a
+// target only while its approval policy is the one pumi requires. If the policy cannot be read for now, the repository
+// stays a target for as long as approved allows, and does not become one otherwise; an answer that trying again does
+// not change (github.Permanent) is taken as a policy that is not the required one. An error listing the repositories is
+// returned as it is, and approved is left as it was; the caller keeps the targets it has.
+func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, approved *approvals, log *slog.Logger) ([]config.Target, error) {
 	a := cfg.AutoTargets
 	repos, err := inst.Repositories(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// The readings this refresh makes or keeps. They replace the old ones at the end, so that a repository that is not
+	// a public target now starts without one when it becomes one again.
+	read := map[string]time.Time{}
 	sort.Slice(repos, func(i, j int) bool { return strings.ToLower(repos[i].FullName) < strings.ToLower(repos[j].FullName) })
 	ids := map[string]string{}
 	for _, t := range cfg.Targets {
@@ -60,26 +86,40 @@ func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, act
 			continue
 		}
 		if !r.Private {
+			key := targetKey(t)
 			policy, err := inst.ForkPRContributorApproval(ctx, r.FullName)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if active(targetKey(t)) {
-					log.Warn("cannot read the approval policy for pull requests from forks; keeping the target until it can be read", "error", err)
-				} else {
-					log.Warn("auto target skipped: cannot read the approval policy for pull requests from forks", "error", err)
-					continue
-				}
-			} else if policy != github.ApprovalAllExternalContributors {
+			switch {
+			case err == nil && policy == github.ApprovalAllExternalContributors:
+				read[key] = approved.now()
+			case err == nil:
 				log.Warn("auto target skipped: a public repository must require approval of workflows from all outside contributors",
 					"approval_policy", policy, "want", github.ApprovalAllExternalContributors)
 				continue
+			case ctx.Err() != nil:
+				return nil, ctx.Err()
+			case github.Permanent(err):
+				log.Warn("auto target skipped: the approval policy for pull requests from forks cannot be read, and trying again does not change the answer", "error", err)
+				continue
+			default:
+				at, ok := approved.read[key]
+				if !ok {
+					log.Warn("auto target skipped: cannot read the approval policy for pull requests from forks", "error", err)
+					continue
+				}
+				if age := approved.now().Sub(at); age > approved.grace {
+					log.Warn("auto target skipped: the approval policy for pull requests from forks could not be read for too long",
+						"error", err, "last_read", at.UTC().Format(time.RFC3339), "grace_s", int(approved.grace/time.Second))
+					continue
+				}
+				read[key] = at
+				log.Warn("cannot read the approval policy for pull requests from forks; keeping the target on the policy read before",
+					"error", err, "last_read", at.UTC().Format(time.RFC3339), "kept_until", at.Add(approved.grace).UTC().Format(time.RFC3339))
 			}
 		}
 		ids[t.ID()] = targetKey(t)
 		out = append(out, t)
 	}
+	approved.read = read
 	return out, nil
 }
 

@@ -85,8 +85,13 @@ start and every `refresh_minutes`, and serves the scale set `auto_targets.scale_
 - A **public** repository is a target only while its approval policy for workflows from pull requests of forks is
   `all_external_contributors` (Settings → Actions → General → "Require approval for all external contributors"); pumi
   reads it (`GET /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval`, Administration: read) at every
-  refresh and logs a warning for the repositories it skips. If the policy cannot be read, a repository already served is
-  kept and a new one is not added. Private repositories are not checked.
+  refresh and logs a warning for the repositories it skips. Private repositories are not checked.
+- If the policy cannot be read for now (GitHub's API fails, a rate limit), the repository stays a target for up to an hour
+  after pumi last read its policy as the required one (with `refresh_minutes` over 40, for one and a half times
+  `refresh_minutes`), so that a failure of the API does not cut off its jobs; after that it is removed like one whose
+  policy was loosened. A repository whose policy pumi has not read yet (a new one, a private one that was made public,
+  any one right after pumi starts) is not a target until the policy can be read. An answer that trying again does not
+  change (403, 404) removes the target at once.
 - If the listing fails, the targets served are kept until the next refresh.
 
 The App needs no permission other than the ones above; pumi asks for a token limited to Administration: read and Metadata:

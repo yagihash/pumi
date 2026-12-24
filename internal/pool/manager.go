@@ -151,9 +151,11 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 
 	var inst Installation
 	var auto []config.Target
+	var approved *approvals
 	if m.cfg.AutoTargets.Enabled {
 		inst = app
-		auto, err = autoTargets(loopCtx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
+		approved = newApprovals(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
+		auto, err = autoTargets(loopCtx, m.cfg, inst, approved, m.log.With("phase", "auto_targets"))
 		if err != nil && loopCtx.Err() == nil {
 			m.log.Error("list the auto targets; serving the targets of the configuration only until the next refresh", "error", err)
 		}
@@ -203,7 +205,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	wg.Go(func() { m.statsLoop(loopCtx) })
 	wg.Go(func() { m.retryLeftoversLoop(loopCtx) })
 	if inst != nil {
-		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst) })
+		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst, approved) })
 	}
 	wg.Wait()
 
@@ -320,8 +322,8 @@ func (m *Manager) applyTargets(ctx, stop context.Context, auto []config.Target) 
 }
 
 // refreshAutoTargets refreshes the auto targets until loopCtx is done. The targets it starts are served until ctx is
-// done.
-func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation) {
+// done. approved is the memory of the approval policies, which the listing on start began.
+func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation, approved *approvals) {
 	t := time.NewTicker(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
 	defer t.Stop()
 	log := m.log.With("phase", "auto_targets")
@@ -331,7 +333,7 @@ func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installa
 			return
 		case <-t.C:
 		}
-		auto, err := autoTargets(loopCtx, m.cfg, inst, m.targets.has, log)
+		auto, err := autoTargets(loopCtx, m.cfg, inst, approved, log)
 		if err != nil {
 			if loopCtx.Err() == nil {
 				log.Warn("list the auto targets; keeping the targets served", "error", err)
