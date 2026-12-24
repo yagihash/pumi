@@ -92,3 +92,40 @@ func TestRunStopsWhenDrainedWhileWaitingOnStart(t *testing.T) {
 		t.Fatalf("a stop during the wait logged an ERROR:\n%s", buf.String())
 	}
 }
+
+// fakeSession records what the context of Close was like while the call ran.
+type fakeSession struct {
+	called  bool
+	ctxErr  error
+	left    time.Duration
+	bounded bool
+	err     error
+}
+
+func (f *fakeSession) Close(ctx context.Context) error {
+	f.called = true
+	f.ctxErr = ctx.Err()
+	if d, ok := ctx.Deadline(); ok {
+		f.bounded = true
+		f.left = time.Until(d)
+	}
+	return f.err
+}
+
+// The message session is deleted after the context of its listener is done, in a time of its own.
+func TestCloseSessionHasItsOwnTime(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	log, buf := jsonLog()
+	sess := &fakeSession{err: errors.New("boom")}
+	closeSession(ctx, sess, log)
+	if !sess.called || sess.ctxErr != nil {
+		t.Fatalf("called=%v context error=%v, want the session deleted with a context that is not done", sess.called, sess.ctxErr)
+	}
+	if !sess.bounded || sess.left > sessionCloseTimeout || sess.left < sessionCloseTimeout-5*time.Second {
+		t.Fatalf("the deleting may take %v (deadline: %v), want %v", sess.left, sess.bounded, sessionCloseTimeout)
+	}
+	if !strings.Contains(buf.String(), `"level":"WARN","msg":"close message session","error":"boom"`) {
+		t.Fatalf("log lacks the failed close:\n%s", buf.String())
+	}
+}

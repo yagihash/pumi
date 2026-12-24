@@ -120,7 +120,7 @@ func TestLogStats(t *testing.T) {
 	}
 	buf.Reset()
 
-	logStats(base, capacity, runs)
+	logStats(ctx, base, capacity, runs)
 
 	var targets []map[string]any
 	var total map[string]any
@@ -151,5 +151,35 @@ func TestLogStats(t *testing.T) {
 	}
 	if total["idle"] != 3.0 || total["shared_used"] != 3.0 || total["shared_max"] != 3.0 || total["cap_denied"] != 1.0 || total["assigned"] != 3.0 {
 		t.Errorf("stats total: %v", total)
+	}
+}
+
+// The stats of a target that is held up (its scaler holds its lock while it starts a runner) do not keep pumi from
+// stopping.
+func TestLogStatsDoesNotHoldUpTheStop(t *testing.T) {
+	s, _, _, _ := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 1}, NewCapacity(1))
+	log, buf := jsonLog()
+	runs := []*targetRun{{t: s.target, scaler: s, log: log}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	s.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		logStats(ctx, log, NewCapacity(1), runs)
+	}()
+	ended := false
+	select {
+	case <-done:
+		ended = true
+	case <-time.After(5 * time.Second):
+	}
+	s.mu.Unlock()
+	if !ended {
+		t.Fatal("the stats waited for the target that was held up after pumi was told to stop")
+	}
+	if buf.String() != "" {
+		t.Fatalf("stats were written without those of every target:\n%s", buf.String())
 	}
 }

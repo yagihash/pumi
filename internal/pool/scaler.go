@@ -54,6 +54,9 @@ const (
 	// goneMemory is how long Reconcile takes a container of a runner just removed for one of its own: a list taken
 	// before the removal may still hold it.
 	goneMemory = 2 * time.Minute
+	// jitTimeout bounds the request for the JIT configuration of a runner. The scaleset client tries a request again for
+	// many minutes, and the scaler holds its lock meanwhile: it gives up instead, and the next reconcile tries again.
+	jitTimeout = time.Minute
 )
 
 type runnerInfo struct {
@@ -309,7 +312,9 @@ func randomSuffix() string {
 func (s *Scaler) startLocked(ctx context.Context, image string) error {
 	name := s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
 	begin := s.now()
-	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
+	jctx, cancel := context.WithTimeout(ctx, jitTimeout)
+	jit, err := s.client.GenerateJitRunnerConfig(jctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}

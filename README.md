@@ -158,6 +158,11 @@ The journal tells how it went: `draining: taking no new jobs and waiting for the
 `waiting_runners`, a `draining` line each time that number goes down, and at the end `drain finished`, `drain timed out;
 stopping the runners left` or `drain interrupted; stopping the runners left now` (with `waited_ms`).
 
+Nothing the Runner VM or GitHub fail to answer holds up the stop. Each command in the VM and each request for a
+runner has a time limit of its own (5 minutes for `podman run`, 1 minute for the list of containers and for a JIT
+configuration, 30 minutes for a pull), and the drain keeps `drain_timeout_seconds` even while a target is still waiting
+for such an answer: its last line then has `held_up` in place of `waiting_runners`.
+
 ## Runner image
 
 The official runner image (`ghcr.io/actions/actions-runner`) has little beyond git, curl, jq and unzip, and a job cannot

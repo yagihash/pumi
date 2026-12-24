@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,9 +25,21 @@ type fakeClient struct {
 	nextID    int
 	removed   []int64
 	removeErr map[int64]error
+	// onJIT, if set, runs before a JIT configuration is made; an error it returns fails the request.
+	onJIT func(ctx context.Context) error
+	// onRemove, if set, sees the context of each removal of a registration.
+	onRemove func(ctx context.Context)
 }
 
-func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+func (f *fakeClient) GenerateJitRunnerConfig(ctx context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	f.mu.Lock()
+	onJIT := f.onJIT
+	f.mu.Unlock()
+	if onJIT != nil {
+		if err := onJIT(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
@@ -36,7 +49,13 @@ func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.Runn
 	}, nil
 }
 
-func (f *fakeClient) RemoveRunner(_ context.Context, id int64) error {
+func (f *fakeClient) RemoveRunner(ctx context.Context, id int64) error {
+	f.mu.Lock()
+	onRemove := f.onRemove
+	f.mu.Unlock()
+	if onRemove != nil {
+		onRemove(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.removeErr[id]; err != nil {
@@ -643,6 +662,64 @@ func TestSweepFailsWhenContainersCannotBeRemoved(t *testing.T) {
 	m := &Manager{rt: rt, store: &fakeStore{recs: map[string]state.Runner{}}, log: discardLog()}
 	if err := m.sweep(context.Background(), nil); err == nil {
 		t.Fatal("sweep succeeded although the containers left behind could not be listed")
+	}
+}
+
+// The registrations an earlier run left are removed one by one before pumi serves anything: each request has a time of
+// its own, so that one GitHub does not answer for does not hold up the start.
+func TestSweepBoundsEachRegistration(t *testing.T) {
+	rt := newFakeRuntime()
+	st := &fakeStore{recs: map[string]state.Runner{"gate-1234abcd-4e5f6a7b": {Name: "gate-1234abcd-4e5f6a7b", Repository: "o/a", ScaleSet: "gate", RunnerID: 5}}}
+	c := &fakeClient{}
+	var left time.Duration
+	c.onRemove = func(ctx context.Context) {
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+	}
+	m := &Manager{rt: rt, store: st, log: discardLog()}
+	if err := m.sweep(context.Background(), map[string]RegistrationClient{"o/a": c}); err != nil {
+		t.Fatal(err)
+	}
+	if left <= 0 || left > cleanupTimeout {
+		t.Fatalf("the removal of a registration may take %v, want up to %v", left, cleanupTimeout)
+	}
+	if len(st.recs) != 0 || !slices.Equal(c.removed, []int64{5}) {
+		t.Fatalf("records=%v removed=%v", st.recs, c.removed)
+	}
+}
+
+// The scaler holds its lock while it asks for the JIT configuration of a runner: it gives up on a request GitHub does
+// not answer, gives the slot of the shared cap back, and the next reconcile starts the runner.
+func TestStartGivesUpOnAJITConfigurationThatDoesNotCome(t *testing.T) {
+	capacity := NewCapacity(1)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	log := logTo(s)
+	var left time.Duration
+	c.onJIT = func(ctx context.Context) error {
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+		return context.DeadlineExceeded
+	}
+	ctx := context.Background()
+	s.Reconcile(ctx)
+	if left <= 0 || left > jitTimeout {
+		t.Fatalf("the request for the JIT configuration may take %v, want up to %v", left, jitTimeout)
+	}
+	if capacity.Used() != 0 || len(rt.containers) != 0 || len(st.recs) != 0 {
+		t.Fatalf("used=%d containers=%v records=%v, want nothing kept of the runner that did not start", capacity.Used(), rt.containers, st.recs)
+	}
+	if !strings.Contains(log.String(), `"level":"ERROR","msg":"start runner","error":"generate JIT config: context deadline exceeded"`) {
+		t.Fatalf("log:\n%s", log.String())
+	}
+
+	c.mu.Lock()
+	c.onJIT = nil
+	c.mu.Unlock()
+	s.Reconcile(ctx)
+	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
+		t.Fatalf("idle=%d used=%d, want the runner started by the next reconcile", idle, capacity.Used())
 	}
 }
 

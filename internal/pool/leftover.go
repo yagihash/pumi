@@ -23,7 +23,11 @@ func removeLeftover(ctx context.Context, c RegistrationClient, store Store, log 
 	if c == nil {
 		log.Warn("no target for the repository of a recorded runner; its registration is left (GitHub removes offline runners later)", "runner", r.Name, "repository", r.Repository)
 	} else if r.RunnerID != 0 {
-		if err := c.RemoveRunner(ctx, int64(r.RunnerID)); err != nil && !registrationGone(err) {
+		// One registration that GitHub does not answer for must not hold up the others, nor the start of pumi.
+		rctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		err := c.RemoveRunner(rctx, int64(r.RunnerID))
+		cancel()
+		if err != nil && !registrationGone(err) {
 			log.Warn("remove registration of a runner left behind", "runner", r.Name, "runner_id", r.RunnerID, "error", err)
 			return
 		}

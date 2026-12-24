@@ -33,6 +33,9 @@ const (
 	drainedStopTimeout = 45 * time.Second
 	minBackoff         = 5 * time.Second
 	maxBackoff         = 5 * time.Minute
+	// sessionCloseTimeout bounds the deleting of a target's message session when its listener ends. pumi waits for it
+	// when it stops, and the scaleset client tries a request again for many minutes.
+	sessionCloseTimeout = 10 * time.Second
 )
 
 type managerRuntime interface {
@@ -533,11 +536,7 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 	if err != nil {
 		return fmt.Errorf("message session: %w", err)
 	}
-	defer func() {
-		if err := session.Close(context.WithoutCancel(ctx)); err != nil {
-			r.log.Warn("close message session", "error", err)
-		}
-	}()
+	defer closeSession(ctx, session, r.log)
 	r.scaler.SetAcquirer(session)
 	l, err := listener.New(session, listener.Config{
 		ScaleSetID: r.scaleSet.ID,
@@ -555,6 +554,21 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 		return nil
 	}
 	return err
+}
+
+type sessionCloser interface {
+	Close(ctx context.Context) error
+}
+
+// closeSession deletes the message session of a listener that ended. The listener ends when its context is done (the
+// target is removed, pumi stops), so the request gets a context of its own; a session GitHub does not delete in time is
+// left to expire.
+func closeSession(ctx context.Context, session sessionCloser, log *slog.Logger) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCloseTimeout)
+	defer cancel()
+	if err := session.Close(cctx); err != nil {
+		log.Warn("close message session", "error", err)
+	}
 }
 
 func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
@@ -619,14 +633,15 @@ func (m *Manager) statsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		logStats(m.log, m.cap, m.targets.list())
+		logStats(ctx, m.log, m.cap, m.targets.list())
 	}
 }
 
 // logStats writes a "stats" record for each target and a "stats total" record
 // for all of them. The counts of the shared cap cover the time since the
-// records before.
-func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
+// records before. When ctx is done before every target gave its stats, it
+// writes nothing.
+func logStats(ctx context.Context, log *slog.Logger, capacity *Capacity, runs []*targetRun) {
 	// A scaler holds its lock while it starts a runner; take the stats of all
 	// targets at once so that a slow start delays only its own target.
 	all := make([]Stats, len(runs))
@@ -634,7 +649,17 @@ func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
 	for i, r := range runs {
 		wg.Go(func() { all[i] = r.scaler.TakeStats() })
 	}
-	wg.Wait()
+	taken := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(taken)
+	}()
+	select {
+	case <-taken:
+	case <-ctx.Done():
+		// pumi is stopping: the drain does not wait for a target that is held up.
+		return
+	}
 	var idle, busy, exiting, assigned, denied int
 	for i, r := range runs {
 		st := all[i]

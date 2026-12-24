@@ -2,8 +2,11 @@ package podman
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -202,5 +205,81 @@ func TestTag(t *testing.T) {
 	want := []string{"exec", "vm", "--force-noninteractive", "--", "podman", "tag", "ghcr.io/o/i@sha256:x", "ghcr.io/o/i:pumi-verified"}
 	if !slices.Equal((*calls)[0].args, want) {
 		t.Fatalf("args = %q", (*calls)[0].args)
+	}
+}
+
+// Every command in the Runner VM has a deadline, whatever context its caller gives: a VM that does not answer must
+// not hold up the caller for good.
+func TestCommandsHaveADeadline(t *testing.T) {
+	var left time.Duration
+	r := &Runtime{incus: "incus", instance: "vm", run: func(ctx context.Context, _ io.Reader, _ string, _ ...string) ([]byte, error) {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Error("the command has no deadline")
+		}
+		left = time.Until(d)
+		return []byte("sha256:" + strings.Repeat("aa", 32)), nil
+	}}
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		call func() error
+		want time.Duration
+	}{
+		{"Start", func() error { return r.Start(ctx, Spec{Name: "n", Image: "i", JITConfig: "j"}) }, startTimeout},
+		{"Remove", func() error { return r.Remove(ctx, "n") }, removeTimeout},
+		{"Wait", func() error { _, err := r.Wait(ctx, "n", 20*time.Second); return err }, 20*time.Second + waitGrace},
+		{"List", func() error { _, err := r.List(ctx, ""); return err }, listTimeout},
+		{"Pull", func() error { return r.Pull(ctx, "i") }, pullTimeout},
+		{"Ready", func() error { return r.Ready(ctx) }, briefTimeout},
+		{"Digests", func() error { _, err := r.Digests(ctx, "i", "i"); return err }, briefTimeout},
+		{"Tag", func() error { return r.Tag(ctx, "i", "t") }, briefTimeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			left = 0
+			if err := tc.call(); err != nil {
+				t.Fatal(err)
+			}
+			if left > tc.want || left < tc.want-10*time.Second {
+				t.Fatalf("the command may take %v, want %v", left.Round(time.Second), tc.want)
+			}
+		})
+	}
+}
+
+// hangingIncus is the path of a command that takes the place of incus and does not answer.
+func hangingIncus(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "incus")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho 'the agent does not answer' >&2\nexec sleep 60\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestExecEndsACommandThatDoesNotAnswer(t *testing.T) {
+	r := New(hangingIncus(t), "vm")
+	begin := time.Now()
+	_, err := r.exec(context.Background(), 200*time.Millisecond, nil, "true")
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "no answer from the Runner VM in 200ms") {
+		t.Fatalf("err = %v, want one that says the Runner VM did not answer in time", err)
+	}
+	if !strings.Contains(err.Error(), "the agent does not answer") {
+		t.Fatalf("err = %v, want what the command wrote to its standard error", err)
+	}
+	if d := time.Since(begin); d > 20*time.Second {
+		t.Fatalf("exec took %v: the command was not ended", d)
+	}
+}
+
+// A command that its caller gave up on is not reported as a Runner VM that does not answer.
+func TestExecOfACallerThatGaveUp(t *testing.T) {
+	r := New(hangingIncus(t), "vm")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := r.exec(ctx, time.Hour, nil, "true")
+	if err == nil || strings.Contains(err.Error(), "no answer from the Runner VM") {
+		t.Fatalf("err = %v, want the error of the command only", err)
 	}
 }

@@ -18,38 +18,64 @@ func drainAll(ctx context.Context, scalers []*Scaler, timeout, poll time.Duratio
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 
-	var wg sync.WaitGroup
-	for _, s := range scalers {
-		wg.Go(func() { s.Drain(ctx) })
-	}
-	wg.Wait()
+	// The scalers are told, and their runners counted, beside the wait below. A scaler holds its lock while it starts or
+	// removes a runner, for as long as the Runner VM and GitHub take to answer: one that is held up must not keep the
+	// drain past its time.
+	stop := make(chan struct{})
+	defer close(stop)
+	counts := make(chan int)
+	go func() {
+		var wg sync.WaitGroup
+		for _, s := range scalers {
+			wg.Go(func() { s.Drain(ctx) })
+		}
+		wg.Wait()
+		for {
+			select {
+			case counts <- pending(scalers):
+			case <-stop:
+				return
+			}
+			select {
+			case <-time.After(poll):
+			case <-stop:
+				return
+			}
+		}
+	}()
 
-	left := pending(scalers)
-	log.Info("draining: taking no new jobs and waiting for the running ones to finish",
-		"waiting_runners", left, "drain_timeout_s", int(timeout/time.Second))
-	tick := time.NewTicker(poll)
-	defer tick.Stop()
-	for left > 0 {
+	// left is not known until every scaler has retired its idle runners.
+	left, known := 0, false
+	waited := func() []any {
+		attrs := []any{"waited_ms", time.Since(begin).Milliseconds()}
+		if known {
+			return append([]any{"waiting_runners", left}, attrs...)
+		}
+		return append(attrs, "held_up", "a target is still starting or removing a runner")
+	}
+	for {
 		select {
 		case <-ctx.Done():
-			log.Warn("drain interrupted; stopping the runners left now",
-				"waiting_runners", left, "waited_ms", time.Since(begin).Milliseconds())
+			log.Warn("drain interrupted; stopping the runners left now", waited()...)
 			return false
 		case <-deadline.C:
-			log.Warn("drain timed out; stopping the runners left",
-				"waiting_runners", left, "waited_ms", time.Since(begin).Milliseconds(), "drain_timeout_s", int(timeout/time.Second))
+			log.Warn("drain timed out; stopping the runners left", append(waited(), "drain_timeout_s", int(timeout/time.Second))...)
 			return false
-		case <-tick.C:
-		}
-		if n := pending(scalers); n != left {
-			left = n
-			if left > 0 {
-				log.Info("draining", "waiting_runners", left, "waited_ms", time.Since(begin).Milliseconds())
+		case n := <-counts:
+			switch {
+			case !known:
+				log.Info("draining: taking no new jobs and waiting for the running ones to finish",
+					"waiting_runners", n, "drain_timeout_s", int(timeout/time.Second))
+			case n != left && n > 0:
+				log.Info("draining", "waiting_runners", n, "waited_ms", time.Since(begin).Milliseconds())
+			}
+			left, known = n, true
+			if left == 0 {
+				log.Info("drain finished", "waited_ms", time.Since(begin).Milliseconds())
+				return true
 			}
 		}
 	}
-	log.Info("drain finished", "waited_ms", time.Since(begin).Milliseconds())
-	return true
 }
 
 func pending(scalers []*Scaler) int {

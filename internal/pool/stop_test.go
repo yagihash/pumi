@@ -192,3 +192,48 @@ func TestDrainAllWithNothingRunning(t *testing.T) {
 		t.Fatalf("pending=%d, want the idle runner retired", s.Pending())
 	}
 }
+
+// A scaler holds its lock while it starts a runner, for as long as the Runner VM and GitHub take to answer. The drain
+// keeps its time all the same.
+func TestDrainAllKeepsItsTimeWhileATargetIsHeldUp(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func() (context.Context, context.CancelFunc, time.Duration)
+		want string
+	}{
+		{"timed out", func() (context.Context, context.CancelFunc, time.Duration) {
+			return context.Background(), func() {}, 50 * time.Millisecond
+		}, `"msg":"drain timed out; stopping the runners left"`},
+		{"told to stop at once", func() (context.Context, context.CancelFunc, time.Duration) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			return ctx, cancel, time.Hour
+		}, `"msg":"drain interrupted; stopping the runners left now"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, _ := busyScaler(t, 1)
+			b := logTo(s)
+			ctx, cancel, timeout := tc.stop()
+			defer cancel()
+
+			s.mu.Lock()
+			done := make(chan bool, 1)
+			go func() { done <- drainAll(ctx, []*Scaler{s}, timeout, 5*time.Millisecond, s.log) }()
+			var ok, ended bool
+			select {
+			case ok = <-done:
+				ended = true
+			case <-time.After(5 * time.Second):
+			}
+			s.mu.Unlock()
+			if !ended {
+				t.Fatal("the drain waited for the target that was held up")
+			}
+			if ok {
+				t.Fatal("drainAll reported no runners left")
+			}
+			if out := b.String(); !strings.Contains(out, tc.want) || !strings.Contains(out, `"held_up":"a target is still starting or removing a runner"`) {
+				t.Fatalf("log:\n%s", out)
+			}
+		})
+	}
+}
