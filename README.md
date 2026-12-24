@@ -49,6 +49,13 @@ Not covered:
   at the same time, the image store, and every later job until the VM is rebuilt (see
   [Rebuilding the Runner VM](#rebuilding-the-runner-vm)). The host stays behind the VM.
 - A job reaches the Internet freely, as on a hosted runner.
+- pumi itself is not kept from the host. It is in the group `incus-admin` so that it can run `incus exec`, and that
+  group may do anything with Incus, which amounts to root on the host (an instance with the host's disk, for one). The
+  sandbox of [`pumi.service`](deploy/pumi.service) (no capabilities, a read-only system) therefore holds only as long
+  as nobody runs code as pumi. What limits that: pumi listens on nothing; from the VM it reads only the bounded output
+  of podman, and passes nothing of it to a command on the host unchecked (names of containers go back into the VM
+  only, digests must look like digests). Incus's restricted group (`incus`, with a project of its own for the VM)
+  would take the rights away; pumi is not set up that way here.
 - The tokens that register the runners are those of the whole installation: Administration: read and write on every
   repository the App is installed on. The scale set client asks GitHub for its token without narrowing it; only the
   tokens pumi itself asks for (to list the repositories and read their settings) are limited to reading. Whoever takes
