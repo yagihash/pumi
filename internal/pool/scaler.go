@@ -231,6 +231,12 @@ func (s *Scaler) desiredLocked() int {
 	return min(s.target.MaxRunners, s.target.MinIdle+s.assigned)
 }
 
+// Fill starts the runners the target wants and has none for yet, as far as the shared cap allows, and retires the
+// idle ones over what it wants. Unlike Reconcile, it does not look at the containers in the Runner VM.
+func (s *Scaler) Fill(ctx context.Context) {
+	s.ensure(ctx)
+}
+
 func (s *Scaler) ensure(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -628,6 +628,8 @@ func closeSession(ctx context.Context, session sessionCloser, log *slog.Logger) 
 	}
 }
 
+// reconcileLoop reconciles the target every reconcileInterval, and lets it take a slot of the shared cap when one comes
+// free.
 func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 	t := time.NewTicker(reconcileInterval)
 	defer t.Stop()
@@ -637,9 +639,13 @@ func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			r.scaler.Reconcile(ctx)
 		case <-changed:
+			// Every target is woken by every slot that comes free, that is, by every job that ends: here it only starts
+			// the runner it may be waiting for. Listing its containers too would run a command in the Runner VM for
+			// each target each time; the ticks do that.
+			r.scaler.Fill(ctx)
 		}
-		r.scaler.Reconcile(ctx)
 	}
 }
 

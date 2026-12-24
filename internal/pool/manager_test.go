@@ -208,3 +208,62 @@ func TestListenUntilGoneEndsWithItsContext(t *testing.T) {
 		t.Fatal("listenUntilGone = true for a listener that was told to stop")
 	}
 }
+
+// countedList is a runtime that counts how often the containers are listed.
+type countedList struct {
+	*fakeRuntime
+	mu    sync.Mutex
+	lists int
+}
+
+func (f *countedList) List(ctx context.Context, target string) ([]string, error) {
+	f.mu.Lock()
+	f.lists++
+	f.mu.Unlock()
+	return f.fakeRuntime.List(ctx, target)
+}
+
+func (f *countedList) listed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
+}
+
+// A slot of the shared cap that comes free wakes every target. The one that waits for it starts its runner, and none
+// lists its containers for that: each list is a command in the Runner VM, for each target, at the end of each job.
+func TestFreedSlotStartsTheWaitingRunnerWithoutAList(t *testing.T) {
+	capacity := NewCapacity(1)
+	if !capacity.TryAcquire() {
+		t.Fatal("could not take the only slot")
+	}
+	rt := &countedList{fakeRuntime: newFakeRuntime()}
+	st := &fakeStore{recs: map[string]state.Runner{}}
+	target := config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}
+	s := NewScaler(target, config.Runner{Image: "img", PidsLimit: 10}, 7, &fakeClient{}, rt, st, capacity, discardLog())
+	m := &Manager{cap: capacity, log: discardLog()}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.reconcileLoop(ctx, &targetRun{t: target, scaler: s, log: discardLog()})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	capacity.Release()
+	waitFor(t, "the runner that waited for the slot", func() bool {
+		if idle, _ := s.Counts(); idle == 1 {
+			return true
+		}
+		// The loop may not have been waiting yet when the slot came free: free one again.
+		if capacity.TryAcquire() {
+			capacity.Release()
+		}
+		return false
+	})
+	if n := rt.listed(); n != 0 {
+		t.Fatalf("the containers were listed %d times, want none before the next tick", n)
+	}
+}
