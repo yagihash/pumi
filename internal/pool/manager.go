@@ -428,6 +428,10 @@ func (m *Manager) watchTargetPolicies(ctx context.Context, inst Installation) {
 // auto_targets.exclude. A repository the App cannot reach is skipped.
 func (m *Manager) removeExcluded(ctx context.Context) {
 	a := m.cfg.AutoTargets
+	owner, err := os.Hostname()
+	if err != nil || owner == "" {
+		owner = "pumi"
+	}
 	for _, repo := range a.Exclude {
 		if ctx.Err() != nil {
 			return
@@ -436,25 +440,43 @@ func (m *Manager) removeExcluded(ctx context.Context) {
 			continue
 		}
 		log := m.log.With("repository", repo, "scale_set", a.ScaleSet, "phase", "exclude")
-		d, err := m.client(repo)
+		c, err := m.client(repo)
 		if err != nil {
 			log.Warn("client for an excluded repository", "error", err)
 			continue
 		}
-		ss, err := d.GetRunnerScaleSet(ctx, defaultRunnerGroupID, a.ScaleSet)
-		switch {
-		case err != nil:
-			log.Debug("cannot look for the scale set of an excluded repository", "error", err)
-		case ss == nil:
-		default:
-			if err := d.DeleteRunnerScaleSet(ctx, ss.ID); err != nil {
-				log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
-			} else {
-				log.Info("deleted the scale set of an excluded repository", "scale_set_id", ss.ID)
-			}
-		}
+		deleteExcluded(ctx, &clientDeleter{Client: c, owner: owner + "-exclude", log: log}, a.ScaleSet, log)
 		m.dropClient(repo)
 	}
+}
+
+// deleteExcluded deletes the scale set name of an excluded repository, if there is one and nothing listens on it. A
+// scale set with a listener is not what an earlier run left behind: another process serves it, and it is left alone.
+// Runners still registered to it do not keep it, as an earlier run that was killed leaves such registrations.
+func deleteExcluded(ctx context.Context, d ScaleSetDeleter, name string, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+	ss, err := d.GetRunnerScaleSet(ctx, defaultRunnerGroupID, name)
+	if err != nil {
+		log.Debug("cannot look for the scale set of an excluded repository", "error", err)
+		return
+	}
+	if ss == nil {
+		return
+	}
+	// Taking the message session of the scale set tells whether a listener holds it, and keeps listeners away until it
+	// is deleted.
+	_, _, release, err := d.RegisteredRunners(ctx, ss)
+	if err != nil {
+		log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
+		return
+	}
+	defer release()
+	if err := d.DeleteRunnerScaleSet(ctx, ss.ID); err != nil {
+		log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
+		return
+	}
+	log.Info("deleted the scale set of an excluded repository", "scale_set_id", ss.ID)
 }
 
 func (m *Manager) systemInfo(scaleSetID int) scaleset.SystemInfo {

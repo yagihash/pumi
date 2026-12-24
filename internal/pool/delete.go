@@ -134,7 +134,9 @@ func (c *clientDeleter) RegisteredRunners(ctx context.Context, ss *scaleset.Runn
 	// The session is held through the delete, and closed only after it, so that no listener takes the scale set
 	// between the check and the delete. The delete removes the session with the scale set, so the close then fails.
 	release := func() {
-		if err := session.Close(context.WithoutCancel(ctx)); err != nil && !sessionGone(err) {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCloseTimeout)
+		defer cancel()
+		if err := session.Close(cctx); err != nil && !sessionGone(err) {
 			c.log.Warn("close the message session", "error", err)
 		}
 	}
