@@ -692,16 +692,14 @@ func (m *Manager) pullImage(ctx context.Context) error {
 }
 
 func (m *Manager) refreshImage(ctx context.Context) {
-	every := time.Duration(m.cfg.Runner.ImageRefreshHours) * time.Hour
+	// A configuration that was loaded has at least 1 hour here. The floor is for one made in code without it, which
+	// would otherwise pull without a pause.
+	every := max(time.Duration(m.cfg.Runner.ImageRefreshHours)*time.Hour, time.Hour)
 	for {
-		wait := m.images.next(every)
-		if wait <= 0 {
-			return
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-time.After(m.images.next(every)):
 		}
 		if err := m.images.refresh(ctx); err != nil && ctx.Err() == nil {
 			m.images.logFailure(err)

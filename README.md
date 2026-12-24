@@ -20,7 +20,8 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
 
 - A job runs in a container of its own, started for it and removed after it (JIT runner, `--rm`).
 - Containers are unprivileged: a user namespace of their own (`--userns=auto`), no capabilities, `no-new-privileges` (no sudo),
-  seccomp and AppArmor, pid, memory and CPU limits.
+  seccomp and AppArmor, and a limit on the number of processes (`runner.pids_limit`). Memory and CPU are limited only
+  when `runner.memory` and `runner.cpus` are set, as in [`deploy/config.example.json`](deploy/config.example.json).
 - The containers live in a VM, not on the host. The host reaches the VM only through `incus exec` (vsock); the VM has no
   network path to the host other than DHCP and DNS on incusbr0.
 - Network: the host's firewall lets the VM out to public addresses only; the VM's own firewall (`deploy/vm/provision.sh`) keeps
@@ -56,7 +57,7 @@ jobs:
 |---|---|
 | `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories. The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
 | `incus.instance` | The Runner VM. |
-| `runner` | The image (pulled again every `image_refresh_hours`: the runner does not update itself), and the limits of each container. `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
+| `runner` | The image (pulled again every `image_refresh_hours`, 24 when it is 0 or left out: the runner does not update itself, and the pull cannot be turned off), and the limits of each container (`pids_limit`, default 4096; `memory` and `cpus`, which have no default: without them a container has no memory or CPU limit). `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
 | `runner.verify` | Optional. pumi verifies the build provenance of each image it pulls, and starts runners only from a digest it verified (see [Verifying the runner image](#verifying-the-runner-image)): `repository` (owner/name that built the image), `signer_workflow` (owner/name/.github/workflows/<file>), `source_ref` (optional, such as `refs/heads/main`), `command` (gh, default `gh` in `$PATH`). Without it, runners start from `image` by its tag, unverified, as for the official image, which has no attestation. |
 | `max_runners` | The cap for all targets together: idle and busy containers. |
 | `drain_timeout_seconds` | How long pumi, when it stops, waits for the running jobs to finish (default 120; see [Stopping](#stopping)). |

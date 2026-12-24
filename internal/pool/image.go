@@ -156,8 +156,9 @@ func (i *runnerImage) logFailure(err error) {
 		"image", i.image, "runner_image", current, "digest", digest, "error", err)
 }
 
-// next returns how long to wait before the next refresh: refreshEvery (0 means never), or, while no image is verified,
-// imageRetryMin doubled at each retry up to imageRetryMax.
+// next returns how long to wait before the next refresh: refreshEvery (runner.image_refresh_hours, which is at least an
+// hour: the configuration takes 0 for the default, 24), or, while no image is verified, imageRetryMin doubled at each
+// retry up to imageRetryMax.
 func (i *runnerImage) next(refreshEvery time.Duration) time.Duration {
 	i.mu.Lock()
 	defer i.mu.Unlock()
