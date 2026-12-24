@@ -39,9 +39,20 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
   digest cannot.
 - pumi listens on nothing.
 
-Not covered: containers on the same bridge can reach each other while they run. Run only jobs you would run on a hosted
-runner, and keep jobs that use secrets or OIDC on hosted runners. For public repositories, require approval for workflows from
-all outside contributors: a pull request from a fork can change the workflow, `runs-on` included.
+Not covered:
+
+- Containers share the kernel of the Runner VM. A job that breaks out of its container reaches the VM: the jobs that run
+  at the same time, the image store, and every later job until the VM is rebuilt (see
+  [Rebuilding the Runner VM](#rebuilding-the-runner-vm)). The host stays behind the VM.
+- A job reaches the Internet freely, as on a hosted runner.
+- The tokens that register the runners are those of the whole installation: Administration: read and write on every
+  repository the App is installed on. The scale set client asks GitHub for its token without narrowing it; only the
+  tokens pumi itself asks for (to list the repositories and read their settings) are limited to reading. Whoever takes
+  over pumi or the host has those rights, so install the App only on the repositories pumi serves.
+
+Run only jobs you would run on a hosted runner, and keep jobs that use secrets or OIDC on hosted runners. For public
+repositories, require approval for workflows from all outside contributors: a pull request from a fork can change the
+workflow, `runs-on` included.
 
 ## Configuration
 
@@ -55,7 +66,7 @@ jobs:
 
 | field | meaning |
 |---|---|
-| `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories. The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
+| `github_app` | The App (Administration: read and write, Metadata: read), installed on the target repositories and on no others (see [Isolation](#isolation)). The key is the systemd credential `private_key_credential` (or a file, `private_key_file`, for testing). |
 | `incus.instance` | The Runner VM. |
 | `runner` | The image (pulled again every `image_refresh_hours`, 24 when it is 0 or left out: the runner does not update itself, and the pull cannot be turned off), and the limits of each container (`pids_limit`, default 4096; `memory` and `cpus`, which have no default: without them a container has no memory or CPU limit). `extra_podman_args` adds options to `podman run`. `exit_timeout_seconds` (default 60) is how long pumi waits, after a job completed, for its runner to exit by itself (it uploads the rest of the job's logs) before it stops the container by force. |
 | `runner.verify` | Optional. pumi verifies the build provenance of each image it pulls, and starts runners only from a digest it verified (see [Verifying the runner image](#verifying-the-runner-image)): `repository` (owner/name that built the image), `signer_workflow` (owner/name/.github/workflows/<file>), `source_ref` (optional, such as `refs/heads/main`), `command` (gh, default `gh` in `$PATH`). Without it, runners start from `image` by its tag, unverified, as for the official image, which has no attestation. |
