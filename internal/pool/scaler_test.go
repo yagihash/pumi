@@ -122,6 +122,17 @@ func (f *fakeRuntime) has(name string) bool {
 	return f.containers[name]
 }
 
+// add puts a container that no scaler started into the VM, with the label of target ("" for none). The runners of a test
+// may be exiting meanwhile, so it takes the lock.
+func (f *fakeRuntime) add(name, target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[name] = true
+	if target != "" {
+		f.targets[name] = target
+	}
+}
+
 func (f *fakeRuntime) List(_ context.Context, target string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -352,9 +363,8 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	for n := range rt.containers {
 		name = n
 	}
-	delete(rt.containers, name)
-	rt.containers["pumi-a-stray"] = true
-	rt.targets["pumi-a-stray"] = s.target.ID()
+	rt.exit(name)
+	rt.add("pumi-a-stray", s.target.ID())
 
 	s.Reconcile(ctx)
 	if _, ok := st.recs[name]; !ok {
@@ -605,11 +615,9 @@ func TestSweepRemovesRunnersOfTheOldNaming(t *testing.T) {
 	st := &fakeStore{recs: map[string]state.Runner{}}
 	// pumi-<scale_set>-<random>, pumi-<scale_set>-<ID>-<random> and the current <scale_set>-<ID>-<random>:
 	// sweep goes by label and record, not by name, so all of them go.
-	rt.containers["pumi-gate-0a1b2c3d"] = true
-	rt.containers["pumi-gate-1234abcd-0a1b2c3d"] = true
-	rt.targets["pumi-gate-1234abcd-0a1b2c3d"] = "1234abcd"
-	rt.containers["gate-1234abcd-4e5f6a7b"] = true
-	rt.targets["gate-1234abcd-4e5f6a7b"] = "1234abcd"
+	rt.add("pumi-gate-0a1b2c3d", "")
+	rt.add("pumi-gate-1234abcd-0a1b2c3d", "1234abcd")
+	rt.add("gate-1234abcd-4e5f6a7b", "1234abcd")
 	st.recs["pumi-gate-0a1b2c3d"] = state.Runner{Name: "pumi-gate-0a1b2c3d", Repository: "O/A", ScaleSet: "gate", RunnerID: 3}
 	st.recs["pumi-gate-1234abcd-0a1b2c3d"] = state.Runner{Name: "pumi-gate-1234abcd-0a1b2c3d", Repository: "o/b", ScaleSet: "gate", RunnerID: 4}
 	st.recs["gate-1234abcd-4e5f6a7b"] = state.Runner{Name: "gate-1234abcd-4e5f6a7b", Repository: "o/b", ScaleSet: "gate", RunnerID: 5}

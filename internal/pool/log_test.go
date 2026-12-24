@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,10 +60,7 @@ func TestLogsDoNotRepeatTargetKeys(t *testing.T) {
 	if err := s.Scale(ctx, stats(2)); err != nil {
 		t.Fatal(err)
 	}
-	var name string
-	for n := range rt.containers {
-		name = n
-	}
+	name := onlyRunner(t, rt)
 	started := &scaleset.RunnerScaleSetMessage{JobStartedMessages: []*scaleset.JobStarted{{
 		RunnerName:     name,
 		JobMessageBase: scaleset.JobMessageBase{RepositoryName: "r", JobDisplayName: "build", WorkflowRunID: 1},
@@ -78,10 +76,15 @@ func TestLogsDoNotRepeatTargetKeys(t *testing.T) {
 	if err := s.Scale(ctx, done); err != nil {
 		t.Fatal(err)
 	}
-	rt.containers["pumi-a-stray"] = true
+	// The runner of the completed job is exiting meanwhile, on a goroutine of its own. The stray carries the target's
+	// label, as List filters by it: Reconcile finds it and logs its removal.
+	rt.add("pumi-a-stray", s.target.ID())
 	s.Reconcile(ctx)
 	s.Shutdown(ctx)
 
+	if !strings.Contains(buf.String(), `"msg":"removing untracked containers"`) {
+		t.Fatalf("the stray container was not found, so its record was not checked:\n%s", buf.String())
+	}
 	var jobStarted int
 	sc := bufio.NewScanner(&buf)
 	for sc.Scan() {
