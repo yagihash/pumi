@@ -31,6 +31,9 @@ UMask=0077
 # pumi and the commands it runs (incus exec, gh) take some tens of megabytes each. This bounds them should one of them
 # take in more than it ought to from the Runner VM or a registry, so that it cannot fill the memory of the host.
 MemoryMax=2G
+# No TasksMax= of pumi's own: systemd's default for a service (15% of what the host allows) bounds the processes and
+# threads, and every command pumi runs has a time limit, so they do not pile up. A lower limit that pumi reached would
+# end it: a Go program that cannot start a thread exits.
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
