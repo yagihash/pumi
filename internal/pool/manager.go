@@ -33,6 +33,9 @@ const (
 	drainedStopTimeout = 45 * time.Second
 	minBackoff         = 5 * time.Second
 	maxBackoff         = 5 * time.Minute
+	// sessionCloseTimeout bounds the deleting of a target's message session when its listener ends. pumi waits for it
+	// when it stops, and the scaleset client tries a request again for many minutes.
+	sessionCloseTimeout = 10 * time.Second
 )
 
 type managerRuntime interface {
@@ -126,11 +129,15 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 		return err
 	}
 	// Right after the host starts, the Runner VM and the name lookups may not be ready yet: wait for them, so that pumi
-	// does not exit and get restarted by systemd.
-	if err := waitReady(ctx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{
+	// does not exit and get restarted by systemd. Told to stop meanwhile, pumi has started nothing and stops.
+	if err := waitReady(loopCtx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{
 		vmReadyCheck(m.cfg.Incus.Instance, m.rt.Ready),
 		gitHubReadyCheck(app.Ready),
 	}); err != nil {
+		if loopCtx.Err() != nil {
+			m.log.Info("stopped while waiting for the Runner VM and GitHub")
+			return nil
+		}
 		return fmt.Errorf("wait for the start: %w", err)
 	}
 
@@ -147,10 +154,12 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 
 	var inst Installation
 	var auto []config.Target
+	var approved *approvals
 	if m.cfg.AutoTargets.Enabled {
 		inst = app
-		auto, err = autoTargets(loopCtx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
-		if err != nil {
+		approved = newApprovals(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
+		auto, err = autoTargets(loopCtx, m.cfg, inst, approved, m.log.With("phase", "auto_targets"))
+		if err != nil && loopCtx.Err() == nil {
 			m.log.Error("list the auto targets; serving the targets of the configuration only until the next refresh", "error", err)
 		}
 		for _, t := range auto {
@@ -177,29 +186,22 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 		return err
 	}
 
-	// Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
-	for _, t := range m.cfg.Targets {
-		if loopCtx.Err() != nil {
-			break
-		}
-		if err := m.targets.add(ctx, t); err != nil {
-			m.stopTargets(ctx)
-			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
-		}
-	}
+	m.startTargets(ctx, loopCtx)
 	if m.cfg.AutoTargets.Enabled {
 		m.applyTargets(ctx, loopCtx, auto)
 	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() { m.keepTargets(ctx, loopCtx, minBackoff, maxBackoff) })
 	if m.cfg.AutoTargets.Enabled {
 		wg.Go(func() { m.removeExcluded(loopCtx) })
 	}
 	wg.Go(func() { m.refreshImage(loopCtx) })
 	wg.Go(func() { m.statsLoop(loopCtx) })
 	wg.Go(func() { m.retryLeftoversLoop(loopCtx) })
+	wg.Go(func() { m.watchTargetPolicies(loopCtx, app) })
 	if inst != nil {
-		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst) })
+		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst, approved, auto) })
 	}
 	wg.Wait()
 
@@ -212,8 +214,65 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	return nil
 }
 
-func (m *Manager) stopTargets(ctx context.Context) {
-	m.stopTargetsWithin(ctx, shutdownTimeout)
+// startTargets starts the targets of the configuration. One that cannot be started (its repository left the
+// installation, GitHub refuses it for now) is logged and left to keepTargets: the others are served all the same.
+// Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
+func (m *Manager) startTargets(ctx, loopCtx context.Context) {
+	for _, t := range m.cfg.Targets {
+		if loopCtx.Err() != nil {
+			return
+		}
+		if err := m.targets.add(ctx, loopCtx, t); err != nil && loopCtx.Err() == nil {
+			m.log.Error("start target; trying again shortly", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err)
+		}
+	}
+}
+
+// keepTargets keeps the targets served until loopCtx is done. It starts anew the ones that stopped being served by
+// themselves (their scale set was gone on GitHub), and starts the ones of the configuration that are not served: they
+// failed to start, on start or anew. The wait between the tries of those starts at first and doubles up to most, so that
+// a target that cannot be served for long costs a few requests every few minutes. An auto target that is not served is
+// left to the refresh of the auto targets.
+func (m *Manager) keepTargets(ctx, loopCtx context.Context, first, most time.Duration) {
+	backoff := first
+	var next time.Time // when the targets left are tried; zero while none is left
+	for {
+		m.targets.restartEnded(ctx, loopCtx)
+		var left []config.Target
+		for _, t := range m.cfg.Targets {
+			if !m.targets.has(targetKey(t)) {
+				left = append(left, t)
+			}
+		}
+		var retry <-chan time.Time
+		switch {
+		case len(left) == 0:
+			backoff, next = first, time.Time{}
+		case next.IsZero():
+			next = time.Now().Add(backoff + rand.N(backoff/2+1))
+			fallthrough
+		default:
+			retry = time.After(time.Until(next))
+		}
+		select {
+		case <-loopCtx.Done():
+			return
+		case <-m.targets.ended:
+			continue
+		case <-retry:
+		}
+		next = time.Time{}
+		backoff = min(backoff*2, most)
+		for _, t := range left {
+			if loopCtx.Err() != nil {
+				return
+			}
+			if err := m.targets.add(ctx, loopCtx, t); err != nil && loopCtx.Err() == nil {
+				m.log.Error("start target; trying again", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err,
+					"in", backoff.Round(time.Second))
+			}
+		}
+	}
 }
 
 func (m *Manager) stopTargetsWithin(ctx context.Context, timeout time.Duration) {
@@ -287,10 +346,21 @@ func (m *Manager) prepare(ctx context.Context, t config.Target) (*targetRun, err
 }
 
 // serve implements targetHooks.
-func (m *Manager) serve(ctx context.Context, r *targetRun) {
+func (m *Manager) serve(ctx context.Context, r *targetRun, lost func()) {
+	serveWith(ctx, lost,
+		func(ctx context.Context) bool { return m.listen(ctx, r) },
+		func(ctx context.Context) { m.reconcileLoop(ctx, r) })
+}
+
+// serveWith runs listen and reconcile until ctx is done, and calls lost when listen says that the scale set is gone.
+func serveWith(ctx context.Context, lost func(), listen func(context.Context) bool, reconcile func(context.Context)) {
 	var wg sync.WaitGroup
-	wg.Go(func() { m.listen(ctx, r) })
-	wg.Go(func() { m.reconcileLoop(ctx, r) })
+	wg.Go(func() {
+		if listen(ctx) {
+			lost()
+		}
+	})
+	wg.Go(func() { reconcile(ctx) })
 	wg.Wait()
 }
 
@@ -316,8 +386,8 @@ func (m *Manager) applyTargets(ctx, stop context.Context, auto []config.Target) 
 }
 
 // refreshAutoTargets refreshes the auto targets until loopCtx is done. The targets it starts are served until ctx is
-// done.
-func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation) {
+// done. approved is the memory of the approval policies, and auto the auto targets, both of the listing on start.
+func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation, approved *approvals, auto []config.Target) {
 	t := time.NewTicker(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
 	defer t.Stop()
 	log := m.log.With("phase", "auto_targets")
@@ -327,14 +397,40 @@ func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installa
 			return
 		case <-t.C:
 		}
-		auto, err := autoTargets(loopCtx, m.cfg, inst, m.targets.has, log)
-		if err != nil {
-			if loopCtx.Err() == nil {
-				log.Warn("list the auto targets; keeping the targets served", "error", err)
-			}
-			continue
+		auto = m.nextAutoTargets(loopCtx, inst, approved, auto, log)
+		if loopCtx.Err() != nil {
+			return
 		}
 		m.applyTargets(ctx, loopCtx, auto)
+	}
+}
+
+// nextAutoTargets returns the auto targets of a refresh, given those of the refresh before.
+func (m *Manager) nextAutoTargets(ctx context.Context, inst Installation, approved *approvals, before []config.Target, log *slog.Logger) []config.Target {
+	auto, err := autoTargets(ctx, m.cfg, inst, approved, log)
+	if err == nil || ctx.Err() != nil {
+		return auto
+	}
+	log.Warn("list the auto targets; keeping the targets of the last refresh, but for public ones whose approval policy does not allow it", "error", err)
+	return keepUnlisted(ctx, before, inst, approved, log)
+}
+
+// watchTargetPolicies warns, on start and every policyCheckInterval, about the targets of the configuration in public
+// repositories that let workflows from pull requests of forks run without approval.
+func (m *Manager) watchTargetPolicies(ctx context.Context, inst Installation) {
+	if len(m.cfg.Targets) == 0 {
+		return
+	}
+	log := m.log.With("phase", "targets")
+	t := time.NewTicker(policyCheckInterval)
+	defer t.Stop()
+	for {
+		warnLooseTargets(ctx, m.cfg, inst, log)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }
 
@@ -342,6 +438,10 @@ func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installa
 // auto_targets.exclude. A repository the App cannot reach is skipped.
 func (m *Manager) removeExcluded(ctx context.Context) {
 	a := m.cfg.AutoTargets
+	owner, err := os.Hostname()
+	if err != nil || owner == "" {
+		owner = "pumi"
+	}
 	for _, repo := range a.Exclude {
 		if ctx.Err() != nil {
 			return
@@ -350,25 +450,43 @@ func (m *Manager) removeExcluded(ctx context.Context) {
 			continue
 		}
 		log := m.log.With("repository", repo, "scale_set", a.ScaleSet, "phase", "exclude")
-		d, err := m.client(repo)
+		c, err := m.client(repo)
 		if err != nil {
 			log.Warn("client for an excluded repository", "error", err)
 			continue
 		}
-		ss, err := d.GetRunnerScaleSet(ctx, defaultRunnerGroupID, a.ScaleSet)
-		switch {
-		case err != nil:
-			log.Debug("cannot look for the scale set of an excluded repository", "error", err)
-		case ss == nil:
-		default:
-			if err := d.DeleteRunnerScaleSet(ctx, ss.ID); err != nil {
-				log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
-			} else {
-				log.Info("deleted the scale set of an excluded repository", "scale_set_id", ss.ID)
-			}
-		}
+		deleteExcluded(ctx, &clientDeleter{Client: c, owner: owner + "-exclude", log: log}, a.ScaleSet, log)
 		m.dropClient(repo)
 	}
+}
+
+// deleteExcluded deletes the scale set name of an excluded repository, if there is one and nothing listens on it. A
+// scale set with a listener is not what an earlier run left behind: another process serves it, and it is left alone.
+// Runners still registered to it do not keep it, as an earlier run that was killed leaves such registrations.
+func deleteExcluded(ctx context.Context, d ScaleSetDeleter, name string, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+	ss, err := d.GetRunnerScaleSet(ctx, defaultRunnerGroupID, name)
+	if err != nil {
+		log.Debug("cannot look for the scale set of an excluded repository", "error", err)
+		return
+	}
+	if ss == nil {
+		return
+	}
+	// Taking the message session of the scale set tells whether a listener holds it, and keeps listeners away until it
+	// is deleted.
+	_, _, release, err := d.RegisteredRunners(ctx, ss)
+	if err != nil {
+		log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
+		return
+	}
+	defer release()
+	if err := d.DeleteRunnerScaleSet(ctx, ss.ID); err != nil {
+		log.Warn("cannot delete the scale set of an excluded repository", "scale_set_id", ss.ID, "error", err)
+		return
+	}
+	log.Info("deleted the scale set of an excluded repository", "scale_set_id", ss.ID)
 }
 
 func (m *Manager) systemInfo(scaleSetID int) scaleset.SystemInfo {
@@ -440,30 +558,66 @@ func (m *Manager) retryLeftoversLoop(ctx context.Context) {
 	}
 }
 
-func (m *Manager) listen(ctx context.Context, r *targetRun) {
+// goneAfterFailures is how many times in a row the listener of a target fails before pumi looks whether its scale set
+// is still on GitHub.
+const goneAfterFailures = 3
+
+// listen runs the listener of r until ctx is done, and starts it again when it fails. It returns before that, and
+// true, when the scale set of r is gone on GitHub: no listener can be started for it then, and the target is started
+// anew, which makes the scale set again.
+func (m *Manager) listen(ctx context.Context, r *targetRun) bool {
 	owner, err := os.Hostname()
 	if err != nil || owner == "" {
 		owner = "pumi"
 	}
-	backoff := minBackoff
+	return listenUntilGone(ctx, r.log, minBackoff, maxBackoff,
+		func(ctx context.Context) error { return m.listenOnce(ctx, r, owner) },
+		func(ctx context.Context) bool { return scaleSetGone(ctx, r.client, r.t.ScaleSet, r.scaleSet.ID) })
+}
+
+// listenUntilGone calls once (a listener, which returns when it fails) again and again until ctx is done, with a wait
+// between the calls that starts at first and doubles up to most. After goneAfterFailures failures in a row it asks gone
+// after each wait, and returns true when gone does.
+func listenUntilGone(ctx context.Context, log *slog.Logger, first, most time.Duration, once func(context.Context) error, gone func(context.Context) bool) bool {
+	backoff := first
+	failures := 0
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := m.listenOnce(ctx, r, owner)
+		err := once(ctx)
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if time.Since(started) > 10*time.Minute {
-			backoff = minBackoff
+			backoff, failures = first, 0
 		}
-		wait := backoff + rand.N(backoff/2)
-		r.log.Error("listener stopped; restarting", "error", err, "in", wait.Round(time.Second))
+		failures++
+		wait := backoff + rand.N(backoff/2+1)
+		log.Error("listener stopped; restarting", "error", err, "in", wait.Round(time.Second))
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(wait):
 		}
-		backoff = min(backoff*2, maxBackoff)
+		backoff = min(backoff*2, most)
+		if failures >= goneAfterFailures && gone(ctx) {
+			log.Error("the scale set is gone on GitHub (it was deleted there); starting the target anew, which makes it again", "error", err)
+			return true
+		}
 	}
+	return false
+}
+
+type scaleSetGetter interface {
+	GetRunnerScaleSet(ctx context.Context, runnerGroupID int, name string) (*scaleset.RunnerScaleSet, error)
+}
+
+// scaleSetGone reports whether GitHub no longer has the scale set id under name: it was deleted there, or deleted and
+// made again. A lookup that fails tells nothing, and the scale set is taken to be there.
+func scaleSetGone(ctx context.Context, c scaleSetGetter, name string, id int) bool {
+	gctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	ss, err := c.GetRunnerScaleSet(gctx, defaultRunnerGroupID, name)
+	return err == nil && (ss == nil || ss.ID != id)
 }
 
 func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) error {
@@ -471,11 +625,7 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 	if err != nil {
 		return fmt.Errorf("message session: %w", err)
 	}
-	defer func() {
-		if err := session.Close(context.WithoutCancel(ctx)); err != nil {
-			r.log.Warn("close message session", "error", err)
-		}
-	}()
+	defer closeSession(ctx, session, r.log)
 	r.scaler.SetAcquirer(session)
 	l, err := listener.New(session, listener.Config{
 		ScaleSetID: r.scaleSet.ID,
@@ -495,6 +645,23 @@ func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) er
 	return err
 }
 
+type sessionCloser interface {
+	Close(ctx context.Context) error
+}
+
+// closeSession deletes the message session of a listener that ended. The listener ends when its context is done (the
+// target is removed, pumi stops), so the request gets a context of its own; a session GitHub does not delete in time is
+// left to expire.
+func closeSession(ctx context.Context, session sessionCloser, log *slog.Logger) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCloseTimeout)
+	defer cancel()
+	if err := session.Close(cctx); err != nil {
+		log.Warn("close message session", "error", err)
+	}
+}
+
+// reconcileLoop reconciles the target every reconcileInterval, and lets it take a slot of the shared cap when one comes
+// free.
 func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 	t := time.NewTicker(reconcileInterval)
 	defer t.Stop()
@@ -504,9 +671,13 @@ func (m *Manager) reconcileLoop(ctx context.Context, r *targetRun) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			r.scaler.Reconcile(ctx)
 		case <-changed:
+			// Every target is woken by every slot that comes free, that is, by every job that ends: here it only starts
+			// the runner it may be waiting for. Listing its containers too would run a command in the Runner VM for
+			// each target each time; the ticks do that.
+			r.scaler.Fill(ctx)
 		}
-		r.scaler.Reconcile(ctx)
 	}
 }
 
@@ -531,16 +702,14 @@ func (m *Manager) pullImage(ctx context.Context) error {
 }
 
 func (m *Manager) refreshImage(ctx context.Context) {
-	every := time.Duration(m.cfg.Runner.ImageRefreshHours) * time.Hour
+	// A configuration that was loaded has at least 1 hour here. The floor is for one made in code without it, which
+	// would otherwise pull without a pause.
+	every := max(time.Duration(m.cfg.Runner.ImageRefreshHours)*time.Hour, time.Hour)
 	for {
-		wait := m.images.next(every)
-		if wait <= 0 {
-			return
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-time.After(m.images.next(every)):
 		}
 		if err := m.images.refresh(ctx); err != nil && ctx.Err() == nil {
 			m.images.logFailure(err)
@@ -557,14 +726,15 @@ func (m *Manager) statsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		logStats(m.log, m.cap, m.targets.list())
+		logStats(ctx, m.log, m.cap, m.targets.list())
 	}
 }
 
 // logStats writes a "stats" record for each target and a "stats total" record
 // for all of them. The counts of the shared cap cover the time since the
-// records before.
-func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
+// records before. When ctx is done before every target gave its stats, it
+// writes nothing.
+func logStats(ctx context.Context, log *slog.Logger, capacity *Capacity, runs []*targetRun) {
 	// A scaler holds its lock while it starts a runner; take the stats of all
 	// targets at once so that a slow start delays only its own target.
 	all := make([]Stats, len(runs))
@@ -572,7 +742,17 @@ func logStats(log *slog.Logger, capacity *Capacity, runs []*targetRun) {
 	for i, r := range runs {
 		wg.Go(func() { all[i] = r.scaler.TakeStats() })
 	}
-	wg.Wait()
+	taken := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(taken)
+	}()
+	select {
+	case <-taken:
+	case <-ctx.Done():
+		// pumi is stopping: the drain does not wait for a target that is held up.
+		return
+	}
 	var idle, busy, exiting, assigned, denied int
 	for i, r := range runs {
 		st := all[i]

@@ -54,6 +54,9 @@ const (
 	// goneMemory is how long Reconcile takes a container of a runner just removed for one of its own: a list taken
 	// before the removal may still hold it.
 	goneMemory = 2 * time.Minute
+	// jitTimeout bounds the request for the JIT configuration of a runner. The scaleset client tries a request again for
+	// many minutes, and the scaler holds its lock meanwhile: it gives up instead, and the next reconcile tries again.
+	jitTimeout = time.Minute
 )
 
 type runnerInfo struct {
@@ -228,6 +231,12 @@ func (s *Scaler) desiredLocked() int {
 	return min(s.target.MaxRunners, s.target.MinIdle+s.assigned)
 }
 
+// Fill starts the runners the target wants and has none for yet, as far as the shared cap allows, and retires the
+// idle ones over what it wants. Unlike Reconcile, it does not look at the containers in the Runner VM.
+func (s *Scaler) Fill(ctx context.Context) {
+	s.ensure(ctx)
+}
+
 func (s *Scaler) ensure(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -309,7 +318,9 @@ func randomSuffix() string {
 func (s *Scaler) startLocked(ctx context.Context, image string) error {
 	name := s.target.ScaleSet + "-" + s.target.ID() + "-" + randomSuffix()
 	begin := s.now()
-	jit, err := s.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
+	jctx, cancel := context.WithTimeout(ctx, jitTimeout)
+	jit, err := s.client.GenerateJitRunnerConfig(jctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
@@ -483,6 +494,9 @@ func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) 
 }
 
 func (s *Scaler) Reconcile(ctx context.Context) {
+	// The list is judged by when it was taken, not by when it is read below: the lock is held while runners start, which
+	// can take longer than vanishGrace, and a runner started meanwhile is not in a list taken before.
+	listed := s.now()
 	names, err := s.rt.List(ctx, s.target.ID())
 	if err != nil {
 		s.log.Warn("list containers", "error", err)
@@ -491,17 +505,17 @@ func (s *Scaler) Reconcile(ctx context.Context) {
 		for _, n := range names {
 			present[n] = true
 		}
-		cctx, cancel := cleanupContext(ctx)
 		s.mu.Lock()
-		now := s.now()
+		// Made once the lock is held, so that the wait for it takes nothing from the time of the removals.
+		cctx, cancel := cleanupContext(ctx)
 		for name, r := range s.runners {
-			if !present[name] && now.Sub(r.started) > vanishGrace {
+			if !present[name] && listed.Sub(r.started) > vanishGrace {
 				s.log.Info("runner container is gone", "runner", name, "busy", r.busy)
 				s.retireLocked(cctx, name, true)
 			}
 		}
 		for name, at := range s.gone {
-			if now.Sub(at) > goneMemory {
+			if listed.Sub(at) > goneMemory {
 				delete(s.gone, name)
 			}
 		}
@@ -583,8 +597,12 @@ func (s *Scaler) owns(r state.Runner) bool {
 	return strings.EqualFold(r.Repository, s.target.Repository) && r.ScaleSet == s.target.ScaleSet
 }
 
+// tracks reports whether the scaler has the runner name. It does not wait for a scaler that is held up (it holds its lock
+// while the Runner VM and GitHub answer, for minutes at worst), and then says yes: its records are looked at next time.
 func (s *Scaler) tracks(name string) bool {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return true
+	}
 	defer s.mu.Unlock()
 	if _, ok := s.runners[name]; ok {
 		return true

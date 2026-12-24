@@ -94,7 +94,7 @@ func TestImageWithoutVerify(t *testing.T) {
 	if img, _ := i.Current(); img != testImage || len(rt.tagged) != 0 {
 		t.Fatalf("Current = %q, tagged %v", img, rt.tagged)
 	}
-	if i.next(time.Hour) != time.Hour || i.next(0) != 0 {
+	if i.next(time.Hour) != time.Hour {
 		t.Fatal("next refresh is not runner.image_refresh_hours")
 	}
 }
@@ -231,10 +231,10 @@ func TestNoVerifiedImageAtStart(t *testing.T) {
 	if !strings.Contains(buf.String(), `"level":"ERROR","msg":"no verified runner image`) {
 		t.Fatalf("log: %s", buf.String())
 	}
-	// Retries come soon after the start, then less often; also without image_refresh_hours.
+	// Retries come soon after the start, then less often, and do not wait for image_refresh_hours.
 	var waits []time.Duration
 	for range 7 {
-		waits = append(waits, m.images.next(0))
+		waits = append(waits, m.images.next(24*time.Hour))
 	}
 	want := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, imageRetryMax, imageRetryMax}
 	if !slices.Equal(waits, want) {

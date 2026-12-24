@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/actions/scaleset"
@@ -152,6 +153,43 @@ func TestSessionGone(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := sessionGone(tt.err); got != tt.want {
 				t.Fatalf("sessionGone(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// The scale set an earlier run left in an excluded repository is deleted, unless something listens on it.
+func TestDeleteExcluded(t *testing.T) {
+	ss := &scaleset.RunnerScaleSet{ID: 7, Name: "pumi-small"}
+	for _, tc := range []struct {
+		name    string
+		d       *fakeDeleter
+		deleted []int
+		log     string
+	}{
+		{"none there", &fakeDeleter{}, nil, ""},
+		{"left by an earlier run", &fakeDeleter{ss: ss, known: true}, []int{7}, `"msg":"deleted the scale set of an excluded repository","scale_set_id":7`},
+		// An earlier run that was killed leaves the registrations of its runners.
+		{"with runners registered", &fakeDeleter{ss: ss, runners: 2, known: true}, []int{7}, `"msg":"deleted the scale set of an excluded repository"`},
+		{"runners unknown", &fakeDeleter{ss: ss}, []int{7}, `"msg":"deleted the scale set of an excluded repository"`},
+		{"served by another process", &fakeDeleter{ss: ss, countErr: fmt.Errorf("%w; stop the process that listens on it first", ErrScaleSetInUse)}, nil,
+			`"level":"WARN","msg":"cannot delete the scale set of an excluded repository","scale_set_id":7,"error":"the scale set has a listener`},
+		{"lookup failed", &fakeDeleter{ss: ss, getErr: errors.New("boom")}, nil, `"level":"DEBUG","msg":"cannot look for the scale set of an excluded repository","error":"boom"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, buf := jsonLog()
+			deleteExcluded(t.Context(), tc.d, "pumi-small", log)
+			if fmt.Sprint(tc.d.deleted) != fmt.Sprint(tc.deleted) {
+				t.Fatalf("deleted %v, want %v", tc.d.deleted, tc.deleted)
+			}
+			if tc.d.held {
+				t.Fatal("the scale set is still held")
+			}
+			if len(tc.deleted) > 0 && tc.d.releasedAfter != 1 {
+				t.Fatal("the scale set was released before it was deleted")
+			}
+			if out := buf.String(); (tc.log == "") != (out == "") || !strings.Contains(out, tc.log) {
+				t.Fatalf("log = %q, want it to hold %q", out, tc.log)
 			}
 		})
 	}

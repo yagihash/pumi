@@ -25,6 +25,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       workflows: ${{ steps.filter.outputs.workflows }}
       vm: ${{ steps.filter.outputs.vm }}
+      host: ${{ steps.filter.outputs.host }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +51,10 @@ jobs:
               - '.github/workflows/release.yml'
             vm:
               - 'deploy/vm/**'
+              - '.github/workflows/ci.yml'
+            host:
+              - 'deploy/host/**'
+              - 'deploy/vm/provision.sh'
               - '.github/workflows/ci.yml'
             workflows:
               - '.github/workflows/**'
@@ -123,7 +128,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck deploy/vm/*.sh scripts/*.sh
+      - run: shellcheck deploy/vm/*.sh deploy/host/*.sh scripts/*.sh
 
   # The Runner VM's firewall on a hosted runner: provision.sh as in the VM, then two containers probe each other.
   vm-isolation:
@@ -162,6 +167,36 @@ jobs:
           sudo nft destroy table bridge pumi_vm_bridge
           sudo env EXPECT=open sh deploy/vm/check-isolation.sh
 
+  # The host's firewall for the Runner VM, without a host: the rules of firewall.sh and check-firewall.sh in network
+  # namespaces that stand for the host, the VM and the Internet. The second step installs the rules on the runner itself.
+  host-firewall:
+    needs: changes
+    if: needs.changes.outputs.host == 'true'
+    # Hosted: the test needs root. On both releases a host may run: their nft and their kernels differ.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: nft
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends nftables
+          fi
+          nft --version
+      - name: The VM reaches DHCP, DNS and public IPv4 addresses, and nothing else of the host or next to it
+        run: sudo env REQUIRE_IPV6=1 sh deploy/host/test.sh
+      - name: The rules stay loaded while nftables.service comes and goes
+        run: sudo env DISPOSABLE=1 sh deploy/host/test-unit.sh
+
   check-actions-security:
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
@@ -184,7 +219,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, go, release-build, shellcheck, vm-isolation, check-actions-security]
+    needs: [changes, go, release-build, shellcheck, vm-isolation, host-firewall, check-actions-security]
     runs-on: ${{ vars.PUMI_SMALL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
@@ -196,4 +231,5 @@ jobs:
           filter-outputs: |
             code
             vm
+            host
             workflows

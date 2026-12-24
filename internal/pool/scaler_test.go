@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,9 +25,21 @@ type fakeClient struct {
 	nextID    int
 	removed   []int64
 	removeErr map[int64]error
+	// onJIT, if set, runs before a JIT configuration is made; an error it returns fails the request.
+	onJIT func(ctx context.Context) error
+	// onRemove, if set, sees the context of each removal of a registration.
+	onRemove func(ctx context.Context)
 }
 
-func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+func (f *fakeClient) GenerateJitRunnerConfig(ctx context.Context, s *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	f.mu.Lock()
+	onJIT := f.onJIT
+	f.mu.Unlock()
+	if onJIT != nil {
+		if err := onJIT(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
@@ -36,7 +49,13 @@ func (f *fakeClient) GenerateJitRunnerConfig(_ context.Context, s *scaleset.Runn
 	}, nil
 }
 
-func (f *fakeClient) RemoveRunner(_ context.Context, id int64) error {
+func (f *fakeClient) RemoveRunner(ctx context.Context, id int64) error {
+	f.mu.Lock()
+	onRemove := f.onRemove
+	f.mu.Unlock()
+	if onRemove != nil {
+		onRemove(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.removeErr[id]; err != nil {
@@ -120,6 +139,17 @@ func (f *fakeRuntime) has(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.containers[name]
+}
+
+// add puts a container that no scaler started into the VM, with the label of target ("" for none). The runners of a test
+// may be exiting meanwhile, so it takes the lock.
+func (f *fakeRuntime) add(name, target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[name] = true
+	if target != "" {
+		f.targets[name] = target
+	}
 }
 
 func (f *fakeRuntime) List(_ context.Context, target string) ([]string, error) {
@@ -352,9 +382,8 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	for n := range rt.containers {
 		name = n
 	}
-	delete(rt.containers, name)
-	rt.containers["pumi-a-stray"] = true
-	rt.targets["pumi-a-stray"] = s.target.ID()
+	rt.exit(name)
+	rt.add("pumi-a-stray", s.target.ID())
 
 	s.Reconcile(ctx)
 	if _, ok := st.recs[name]; !ok {
@@ -374,6 +403,72 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	}
 	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
 		t.Fatalf("not replaced: idle=%d used=%d", idle, capacity.Used())
+	}
+}
+
+// heldList is a runtime whose first List returns only when release is closed; listed is closed once it has read the
+// containers.
+type heldList struct {
+	*fakeRuntime
+	once            sync.Once
+	listed, release chan struct{}
+}
+
+func (f *heldList) List(ctx context.Context, target string) ([]string, error) {
+	names, err := f.fakeRuntime.List(ctx, target)
+	f.once.Do(func() {
+		close(f.listed)
+		<-f.release
+	})
+	return names, err
+}
+
+// A list taken before a runner started does not hold its container. However long Reconcile waited between taking the
+// list and reading it, it must not take that runner for one whose container is gone.
+func TestReconcileKeepsRunnerStartedAfterTheList(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	var clock sync.Mutex
+	now := time.Now()
+	s.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+		return now
+	}
+	held := &heldList{fakeRuntime: rt, listed: make(chan struct{}), release: make(chan struct{})}
+	s.rt = held
+	ctx := context.Background()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Reconcile(ctx)
+	}()
+	<-held.listed
+	// The list holds no container. A message of the listener now starts the runner.
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	name := onlyRunner(t, rt)
+	// Reconcile reads the list only after more than vanishGrace, as when it waits for the lock.
+	clock.Lock()
+	now = now.Add(vanishGrace + time.Second)
+	clock.Unlock()
+	close(held.release)
+	<-done
+
+	c.mu.Lock()
+	removed := slices.Clone(c.removed)
+	c.mu.Unlock()
+	st.mu.Lock()
+	_, recorded := st.recs[name]
+	st.mu.Unlock()
+	if !rt.has(name) || len(removed) != 0 || !recorded {
+		t.Fatalf("reconcile removed a runner that started after the list was taken: container=%v registrations removed=%v recorded=%v",
+			rt.has(name), removed, recorded)
+	}
+	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
+		t.Fatalf("idle=%d used=%d, want the one runner kept", idle, capacity.Used())
 	}
 }
 
@@ -539,11 +634,9 @@ func TestSweepRemovesRunnersOfTheOldNaming(t *testing.T) {
 	st := &fakeStore{recs: map[string]state.Runner{}}
 	// pumi-<scale_set>-<random>, pumi-<scale_set>-<ID>-<random> and the current <scale_set>-<ID>-<random>:
 	// sweep goes by label and record, not by name, so all of them go.
-	rt.containers["pumi-gate-0a1b2c3d"] = true
-	rt.containers["pumi-gate-1234abcd-0a1b2c3d"] = true
-	rt.targets["pumi-gate-1234abcd-0a1b2c3d"] = "1234abcd"
-	rt.containers["gate-1234abcd-4e5f6a7b"] = true
-	rt.targets["gate-1234abcd-4e5f6a7b"] = "1234abcd"
+	rt.add("pumi-gate-0a1b2c3d", "")
+	rt.add("pumi-gate-1234abcd-0a1b2c3d", "1234abcd")
+	rt.add("gate-1234abcd-4e5f6a7b", "1234abcd")
 	st.recs["pumi-gate-0a1b2c3d"] = state.Runner{Name: "pumi-gate-0a1b2c3d", Repository: "O/A", ScaleSet: "gate", RunnerID: 3}
 	st.recs["pumi-gate-1234abcd-0a1b2c3d"] = state.Runner{Name: "pumi-gate-1234abcd-0a1b2c3d", Repository: "o/b", ScaleSet: "gate", RunnerID: 4}
 	st.recs["gate-1234abcd-4e5f6a7b"] = state.Runner{Name: "gate-1234abcd-4e5f6a7b", Repository: "o/b", ScaleSet: "gate", RunnerID: 5}
@@ -569,6 +662,64 @@ func TestSweepFailsWhenContainersCannotBeRemoved(t *testing.T) {
 	m := &Manager{rt: rt, store: &fakeStore{recs: map[string]state.Runner{}}, log: discardLog()}
 	if err := m.sweep(context.Background(), nil); err == nil {
 		t.Fatal("sweep succeeded although the containers left behind could not be listed")
+	}
+}
+
+// The registrations an earlier run left are removed one by one before pumi serves anything: each request has a time of
+// its own, so that one GitHub does not answer for does not hold up the start.
+func TestSweepBoundsEachRegistration(t *testing.T) {
+	rt := newFakeRuntime()
+	st := &fakeStore{recs: map[string]state.Runner{"gate-1234abcd-4e5f6a7b": {Name: "gate-1234abcd-4e5f6a7b", Repository: "o/a", ScaleSet: "gate", RunnerID: 5}}}
+	c := &fakeClient{}
+	var left time.Duration
+	c.onRemove = func(ctx context.Context) {
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+	}
+	m := &Manager{rt: rt, store: st, log: discardLog()}
+	if err := m.sweep(context.Background(), map[string]RegistrationClient{"o/a": c}); err != nil {
+		t.Fatal(err)
+	}
+	if left <= 0 || left > cleanupTimeout {
+		t.Fatalf("the removal of a registration may take %v, want up to %v", left, cleanupTimeout)
+	}
+	if len(st.recs) != 0 || !slices.Equal(c.removed, []int64{5}) {
+		t.Fatalf("records=%v removed=%v", st.recs, c.removed)
+	}
+}
+
+// The scaler holds its lock while it asks for the JIT configuration of a runner: it gives up on a request GitHub does
+// not answer, gives the slot of the shared cap back, and the next reconcile starts the runner.
+func TestStartGivesUpOnAJITConfigurationThatDoesNotCome(t *testing.T) {
+	capacity := NewCapacity(1)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	log := logTo(s)
+	var left time.Duration
+	c.onJIT = func(ctx context.Context) error {
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+		return context.DeadlineExceeded
+	}
+	ctx := context.Background()
+	s.Reconcile(ctx)
+	if left <= 0 || left > jitTimeout {
+		t.Fatalf("the request for the JIT configuration may take %v, want up to %v", left, jitTimeout)
+	}
+	if capacity.Used() != 0 || len(rt.containers) != 0 || len(st.recs) != 0 {
+		t.Fatalf("used=%d containers=%v records=%v, want nothing kept of the runner that did not start", capacity.Used(), rt.containers, st.recs)
+	}
+	if !strings.Contains(log.String(), `"level":"ERROR","msg":"start runner","error":"generate JIT config: context deadline exceeded"`) {
+		t.Fatalf("log:\n%s", log.String())
+	}
+
+	c.mu.Lock()
+	c.onJIT = nil
+	c.mu.Unlock()
+	s.Reconcile(ctx)
+	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
+		t.Fatalf("idle=%d used=%d, want the runner started by the next reconcile", idle, capacity.Used())
 	}
 }
 

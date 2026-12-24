@@ -1,8 +1,10 @@
 [Unit]
 Description=pumi: ephemeral GitHub Actions runners
 Documentation=https://github.com/yagihash/pumi
-Wants=network-online.target
-After=network-online.target incus.service incus.socket
+# pumi-firewall.service is the host's firewall for the Runner VM (deploy/host/firewall.sh). It is loaded at boot by
+# itself; this starts it with pumi should it have been stopped. A host without it starts pumi all the same.
+Wants=network-online.target pumi-firewall.service
+After=network-online.target incus.service incus.socket pumi-firewall.service
 
 [Service]
 Type=exec
@@ -10,6 +12,10 @@ ExecStart=/usr/local/bin/pumi -config /etc/pumi/config.json
 LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key
 Restart=on-failure
 RestartSec=15s
+# pumi exits with 78 when its configuration cannot be used: starting it again changes nothing, so the unit stays failed
+# until the file is fixed (pumi -check tells what is wrong). Not 2, which is also the status of a Go program that
+# panicked, and pumi is to be started again then.
+RestartPreventExitStatus=78
 KillMode=mixed
 # On SIGTERM pumi waits up to drain_timeout_seconds (default 120) for the running jobs, then removes the runners (up to
 # 45 s). Raise this with drain_timeout_seconds.
@@ -22,6 +28,12 @@ StateDirectory=pumi
 StateDirectoryMode=0700
 Environment=INCUS_CONF=%S/pumi/incus-cli
 UMask=0077
+# pumi and the commands it runs (incus exec, gh) take some tens of megabytes each. This bounds them should one of them
+# take in more than it ought to from the Runner VM or a registry, so that it cannot fill the memory of the host.
+MemoryMax=2G
+# No TasksMax= of pumi's own: systemd's default for a service (15% of what the host allows) bounds the processes and
+# threads, and every command pumi runs has a time limit, so they do not pile up. A lower limit that pumi reached would
+# end it: a Go program that cannot start a thread exits.
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

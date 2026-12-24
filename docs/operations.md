@@ -108,8 +108,17 @@ Check both before the binary goes on the host.
    run for a while.
 
 The release archives hold the binary, `pumi.service` and `config.example.json` only. The VM scripts
-(`deploy/vm/`, `deploy/pumi-vm-rebuild.*`) come from a checkout of the same tag; see
-[Rebuilding the Runner VM](#rebuilding-the-runner-vm).
+(`deploy/vm/`, `deploy/pumi-vm-rebuild.*`) and the host's firewall (`deploy/host/`) come from a checkout of the same
+tag; see [Rebuilding the Runner VM](#rebuilding-the-runner-vm) and
+[The host's firewall](../README.md#the-hosts-firewall). To see whether the firewall's rules changed with a release, in
+the checkout of its tag on the host:
+
+```sh
+sudo sh deploy/host/firewall.sh print | sudo diff - /etc/pumi/host-firewall.nft
+```
+
+If they differ, run `sudo sh deploy/host/firewall.sh` again (it keeps the settings of the last run, and replaces the rules
+in one step, without a moment in which they are off), and `sudo sh deploy/host/check-firewall.sh` after it.
 
 ## Renewing the App key
 
@@ -189,7 +198,9 @@ from the App): renew it too.
 
 The App (Administration: read and write, Metadata: read) must be installed on a repository for pumi to serve it:
 GitHub → Settings → Applications → Installed GitHub Apps → the App → Configure → Repository access. For a public repository, set its approval
-policy first: Settings → Actions → General → "Require approval for all external contributors".
+policy first: Settings → Actions → General → "Require approval for all external contributors". Without it, pumi does
+not serve the repository as an auto target, and warns about it on start and every hour if it is in `targets`
+(`journalctl -u pumi -o cat | grep 'approval'`).
 
 ### With `auto_targets`
 
@@ -216,6 +227,17 @@ journalctl -u pumi -o cat -n 50
 
 A target is `{"repository": "owner/name", "scale_set": "...", "min_idle": 0, "max_runners": 2}`; see the
 [README](../README.md#configuration). If `-check` fails, pumi is not restarted: fix the file, or put `config.json.prev` back.
+A pumi that is started with a configuration `-check` refuses exits with status 78, and systemd does not start it again
+(`RestartPreventExitStatus=78`): `systemctl status pumi` shows `status=78/CONFIG` until the file is fixed and pumi is
+started. After any other failure systemd starts pumi again every 15 s, as before.
+
+`-check` does not ask GitHub. Each target that started logs `scale set ready` and `listening for jobs`; one that could
+not be started (a mistyped repository, one the App is not installed on) logs `start target; trying again` at ERROR,
+while the others are served and pumi keeps running. Look for it after the restart:
+
+```sh
+journalctl -u pumi -o cat --since -5min | grep '"level":"ERROR"'
+```
 
 pumi does not delete the scale set of a target taken out of `targets`. After the restart, delete it with
 `pumi delete-scale-set`, which reads the key through systemd as the service does:
@@ -449,9 +471,11 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
 | A runner's own log | `sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name>` (kept 7 days; see [Runner logs in the VM](#runner-logs-in-the-vm)) |
 | Is the VM up? | `sudo incus list pumi-runner` |
+| The host's firewall for the VM | `systemctl status pumi-firewall`, `sudo nft list table inet pumi_host` (the counters count what was dropped), and `sudo sh deploy/host/check-firewall.sh` from a checkout, which probes from the VM (about a minute; see [The host's firewall](../README.md#the-hosts-firewall)) |
 | The containers' AppArmor profile | `sudo incus exec pumi-runner -- grep pumi-runner /sys/kernel/security/apparmor/profiles` (see [AppArmor profile of the runners](#apparmor-profile-of-the-runners)) |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
 | The runner image in use | `sudo incus exec pumi-runner -- podman images --digests` and `runner.image` of the configuration; with `runner.verify`, the last `runner image verified` record of the journal (`runner_image`) |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
 | GitHub's view | the repository's Settings → Actions → Runners: the scale sets and their runners, and the jobs waiting for them |
+| Public repositories that let fork pull requests run without approval | `journalctl -u pumi -o cat --since -70min \| grep '"level":"WARN"' \| grep approval` (skipped as auto targets; only warned about in `targets`) |
 | How long jobs waited | `scripts/job-times.sh -R owner/name -l pumi-small -l ubuntu-latest -s 2026-12-01` |

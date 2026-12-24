@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yagihash/pumi/internal/capture"
 )
 
 const (
@@ -34,20 +36,25 @@ func New(incusCmd, instance string) *Runtime {
 	return &Runtime{incus: incusCmd, instance: instance, run: runCommand}
 }
 
+// What pumi keeps of the output of a command in the Runner VM. The longest it reads is the list of the runners'
+// containers, of some 60 bytes each; a VM that sends more than this is not one to believe.
+const (
+	maxStdout = 1 << 20
+	maxStderr = 64 << 10
+)
+
 func runCommand(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = stdin
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := capture.Run(cmd, maxStdout, maxStderr)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
 		if len(msg) > 2000 {
 			msg = msg[:2000] + "..."
 		}
-		return stdout.Bytes(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(redact(args), " "), err, msg)
+		return stdout, fmt.Errorf("%s %s: %w: %s", name, strings.Join(redact(args), " "), err, msg)
 	}
-	return stdout.Bytes(), nil
+	return stdout, nil
 }
 
 func redact(args []string) []string {
@@ -57,9 +64,37 @@ func redact(args []string) []string {
 	return args
 }
 
-func (r *Runtime) podman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
-	full := append([]string{"exec", r.instance, "--force-noninteractive", "--", "podman"}, args...)
-	return r.run(ctx, stdin, r.incus, full...)
+// How long pumi lets a command in the Runner VM take. Each is many times what the command takes: it is there to end a
+// command that does not answer at all (the VM froze, its agent or podman hangs), which would otherwise hold up its
+// caller for good, and not to hurry a slow one.
+const (
+	// With --userns=auto, the first container of an image may wait for podman to copy the image's layers.
+	startTimeout = 5 * time.Minute
+	// podman rm --force gives each container 10 seconds to stop before it kills it.
+	removeTimeout = 3 * time.Minute
+	listTimeout   = time.Minute
+	// A first pull of the runner image over a slow line.
+	pullTimeout = 30 * time.Minute
+	// true, image inspect, tag.
+	briefTimeout = time.Minute
+	// waitGrace is how much longer than the timeout(1) in the VM pumi waits for podman wait to answer.
+	waitGrace = time.Minute
+)
+
+// exec runs args in the Runner VM, for at most timeout.
+func (r *Runtime) exec(ctx context.Context, timeout time.Duration, stdin io.Reader, args ...string) ([]byte, error) {
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	full := append([]string{"exec", r.instance, "--force-noninteractive", "--"}, args...)
+	out, err := r.run(tctx, stdin, r.incus, full...)
+	if err != nil && tctx.Err() != nil && ctx.Err() == nil {
+		return out, fmt.Errorf("no answer from the Runner VM in %s (%w): %w", timeout, context.DeadlineExceeded, err)
+	}
+	return out, err
+}
+
+func (r *Runtime) podman(ctx context.Context, timeout time.Duration, stdin io.Reader, args ...string) ([]byte, error) {
+	return r.exec(ctx, timeout, stdin, append([]string{"podman"}, args...)...)
 }
 
 type Spec struct {
@@ -112,8 +147,7 @@ func (r *Runtime) Start(ctx context.Context, s Spec) error {
 	if s.JITConfig == "" || strings.ContainsAny(s.JITConfig, "\n\r") {
 		return errors.New("invalid JIT configuration")
 	}
-	full := append([]string{"exec", r.instance, "--force-noninteractive", "--", "sh", "-c", startScript, "pumi-start"}, runArgs(s)...)
-	_, err := r.run(ctx, strings.NewReader(s.JITConfig+"\n"), r.incus, full...)
+	_, err := r.exec(ctx, startTimeout, strings.NewReader(s.JITConfig+"\n"), append([]string{"sh", "-c", startScript, "pumi-start"}, runArgs(s)...)...)
 	return err
 }
 
@@ -121,7 +155,7 @@ func (r *Runtime) Remove(ctx context.Context, names ...string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	_, err := r.podman(ctx, nil, append([]string{"rm", "--force", "--ignore", "--time", "10"}, names...)...)
+	_, err := r.podman(ctx, removeTimeout, nil, append([]string{"rm", "--force", "--ignore", "--time", "10"}, names...)...)
 	return err
 }
 
@@ -132,8 +166,7 @@ const timedOut = 124
 // time. timeout(1) bounds the wait inside the Runner VM too, so that a wait pumi gave up on does not stay there.
 func (r *Runtime) Wait(ctx context.Context, name string, timeout time.Duration) (bool, error) {
 	secs := max(1, int((timeout+time.Second-1)/time.Second))
-	_, err := r.run(ctx, nil, r.incus, "exec", r.instance, "--force-noninteractive", "--",
-		"timeout", strconv.Itoa(secs), "podman", "wait", "--ignore", name)
+	_, err := r.exec(ctx, timeout+waitGrace, nil, "timeout", strconv.Itoa(secs), "podman", "wait", "--ignore", name)
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == timedOut && ctx.Err() == nil {
 		return false, nil
@@ -150,7 +183,7 @@ func (r *Runtime) List(ctx context.Context, target string) ([]string, error) {
 		args = append(args, "--filter", "label="+LabelTarget+"="+target)
 	}
 	args = append(args, "--format", "{{.Names}}")
-	out, err := r.podman(ctx, nil, args...)
+	out, err := r.podman(ctx, listTimeout, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -173,13 +206,13 @@ func (r *Runtime) RemoveAll(ctx context.Context) ([]string, error) {
 }
 
 func (r *Runtime) Pull(ctx context.Context, image string) error {
-	_, err := r.podman(ctx, nil, "pull", "--quiet", image)
+	_, err := r.podman(ctx, pullTimeout, nil, "pull", "--quiet", image)
 	return err
 }
 
 // Ready runs true in the Runner VM: it fails until incus exec reaches the VM, as while the VM or its agent is starting.
 func (r *Runtime) Ready(ctx context.Context) error {
-	_, err := r.run(ctx, nil, r.incus, "exec", r.instance, "--force-noninteractive", "--", "true")
+	_, err := r.exec(ctx, briefTimeout, nil, "true")
 	return err
 }
 
@@ -189,7 +222,7 @@ var digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // was pulled by, then the others podman knows for it in repository, such as the digest of the index (manifest list)
 // of a multi-platform image.
 func (r *Runtime) Digests(ctx context.Context, image, repository string) ([]string, error) {
-	out, err := r.podman(ctx, nil, "image", "inspect", "--format", "{{.Digest}}{{range .RepoDigests}}\n{{.}}{{end}}", image)
+	out, err := r.podman(ctx, briefTimeout, nil, "image", "inspect", "--format", "{{.Digest}}{{range .RepoDigests}}\n{{.}}{{end}}", image)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +243,6 @@ func (r *Runtime) Digests(ctx context.Context, image, repository string) ([]stri
 
 // Tag adds the name tag to the local image.
 func (r *Runtime) Tag(ctx context.Context, image, tag string) error {
-	_, err := r.podman(ctx, nil, "tag", image, tag)
+	_, err := r.podman(ctx, briefTimeout, nil, "tag", image, tag)
 	return err
 }

@@ -6,11 +6,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/actions/scaleset"
 
 	"github.com/yagihash/pumi/internal/config"
 )
+
+// prepareTimeout bounds the making of a target's scale set. The scaleset client tries a request again for much longer;
+// a target that is not ready by then is left for the next try, and the other targets do not wait for it.
+const prepareTimeout = 2 * time.Minute
 
 // targetRun is a target being served: its scale set, its scaler, and the goroutines that listen and reconcile.
 type targetRun struct {
@@ -22,14 +28,19 @@ type targetRun struct {
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// ended is set when the target stopped being served by itself (its scale set is gone on GitHub). restartEnded then
+	// stops it and starts the target anew.
+	ended atomic.Bool
 }
 
 // targetHooks does the work of a targetSet that talks to GitHub and podman.
 type targetHooks interface {
 	// prepare makes the scale set of t and a scaler for it, and does not start anything.
 	prepare(ctx context.Context, t config.Target) (*targetRun, error)
-	// serve listens and reconciles for r until ctx is done.
-	serve(ctx context.Context, r *targetRun)
+	// serve listens and reconciles for r until ctx is done. It calls lost when the target cannot be listened for any more
+	// and has to be started anew: its scale set is gone on GitHub. It goes on reconciling then, so that a runner that ends
+	// meanwhile is noticed: a drain waits for the runners, and starts nothing anew.
+	serve(ctx context.Context, r *targetRun, lost func())
 	// retire is called after a target that is no longer wanted has stopped and its runners are removed.
 	retire(ctx context.Context, r *targetRun)
 }
@@ -39,41 +50,112 @@ type targetSet struct {
 	hooks targetHooks
 	log   *slog.Logger
 
+	// changing is held while a target is started or removed. Two loops start targets (the refresh of the auto targets,
+	// and the tries of those of the configuration that failed): one at a time, so that none is started twice.
+	changing sync.Mutex
+
 	mu   sync.Mutex
 	runs map[string]*targetRun // by targetKey
+
+	// ended gets a value when a target stopped being served by itself, for the loop that calls restartEnded.
+	ended chan struct{}
 }
 
 func newTargetSet(h targetHooks, log *slog.Logger) *targetSet {
-	return &targetSet{hooks: h, log: log, runs: map[string]*targetRun{}}
+	return &targetSet{hooks: h, log: log, runs: map[string]*targetRun{}, ended: make(chan struct{}, 1)}
 }
 
-// add starts serving t. ctx bounds the target's goroutines.
-func (s *targetSet) add(ctx context.Context, t config.Target) error {
+// add starts serving t, unless it is served already. The target is made ready until stop is done (pumi drains) or
+// prepareTimeout passed; once started, it is served until ctx is done.
+func (s *targetSet) add(ctx, stop context.Context, t config.Target) error {
+	s.changing.Lock()
+	defer s.changing.Unlock()
+	return s.start(ctx, stop, t)
+}
+
+// start is add for a caller that holds changing.
+func (s *targetSet) start(ctx, stop context.Context, t config.Target) error {
 	key := targetKey(t)
 	if s.has(key) {
 		return nil
 	}
-	r, err := s.hooks.prepare(ctx, t)
+	pctx, cancel := context.WithTimeout(stop, prepareTimeout)
+	r, err := s.hooks.prepare(pctx, t)
+	cancel()
 	if err != nil {
 		return err
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
-	r.wg.Go(func() { s.hooks.serve(rctx, r) })
+	r.wg.Go(func() {
+		s.hooks.serve(rctx, r, func() {
+			r.ended.Store(true)
+			select {
+			case s.ended <- struct{}{}:
+			default:
+			}
+		})
+	})
 	s.mu.Lock()
 	s.runs[key] = r
 	s.mu.Unlock()
 	return nil
 }
 
-// stop stops serving r and removes its runners.
+// restartEnded stops the targets that stopped being served by themselves, removes their runners, and starts them anew,
+// until stop is done. One that cannot be started is no longer served: whoever keeps the targets served starts it later.
+func (s *targetSet) restartEnded(ctx, stop context.Context) {
+	s.changing.Lock()
+	defer s.changing.Unlock()
+	for _, r := range s.list() {
+		if stop.Err() != nil {
+			return
+		}
+		if !r.ended.Load() {
+			continue
+		}
+		s.mu.Lock()
+		delete(s.runs, targetKey(r.t))
+		s.mu.Unlock()
+		r.log.Info("stopping the target and removing its runners, to start it anew")
+		sctx, cancel := removalContext(ctx, stop)
+		stopRun(sctx, r)
+		cancel()
+		if err := s.start(ctx, stop, r.t); err != nil && stop.Err() == nil {
+			s.log.Error("start target anew; trying again later", "repository", r.t.Repository, "scale_set", r.t.ScaleSet, "error", err)
+		}
+	}
+}
+
+// stopGrace is how long the removal of a single target's runners goes on once pumi drains or stops. The drain of the
+// other targets waits for it, out of the time systemd gives pumi to stop. What is left is removed at the next start.
+const stopGrace = 15 * time.Second
+
+// removalContext returns the context for the removal of a target's runners while pumi runs: it lasts shutdownTimeout,
+// and no longer than stopGrace after stop is done.
+func removalContext(ctx, stop context.Context) (context.Context, context.CancelFunc) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	unhook := context.AfterFunc(stop, func() {
+		select {
+		case <-time.After(stopGrace):
+			cancel()
+		case <-rctx.Done():
+		}
+	})
+	return rctx, func() {
+		unhook()
+		cancel()
+	}
+}
+
+// stopRun stops serving r and removes its runners.
 func stopRun(ctx context.Context, r *targetRun) {
 	r.cancel()
 	r.wg.Wait()
 	r.scaler.Shutdown(ctx)
 }
 
-// remove stops serving the target key, removes its runners, and retires it.
+// remove stops serving the target key, removes its runners, and retires it. The caller holds changing.
 func (s *targetSet) remove(ctx context.Context, key string) {
 	s.mu.Lock()
 	r, ok := s.runs[key]
@@ -96,6 +178,8 @@ func (s *targetSet) apply(ctx context.Context, want []config.Target) {
 // applyUntil is apply that stops between targets once stop is done (pumi drains). The targets it starts are served until
 // ctx is done.
 func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) {
+	s.changing.Lock()
+	defer s.changing.Unlock()
 	keep := make(map[string]bool, len(want))
 	for _, t := range want {
 		keep[targetKey(t)] = true
@@ -105,7 +189,7 @@ func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) 
 			return
 		}
 		if !keep[key] {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+			rctx, cancel := removalContext(ctx, stop)
 			s.remove(rctx, key)
 			cancel()
 		}
@@ -117,7 +201,7 @@ func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) 
 		if s.has(targetKey(t)) {
 			continue
 		}
-		if err := s.add(ctx, t); err != nil {
+		if err := s.start(ctx, stop, t); err != nil && stop.Err() == nil {
 			s.log.Error("start target; trying again at the next refresh", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err)
 		}
 	}

@@ -3,7 +3,6 @@
 package attest
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yagihash/pumi/internal/capture"
 )
 
 // Timeout bounds one run of gh attestation verify.
@@ -130,21 +131,26 @@ func (g *GH) env(token string) []string {
 	return env
 }
 
+// What pumi keeps of the output of gh: the attestations it verified, as JSON, of some tens of kilobytes each. They are
+// made of what the registry sent.
+const (
+	maxStdout = 8 << 20
+	maxStderr = 64 << 10
+)
+
 func runCommand(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = env
 	cmd.Dir = "/"
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := capture.Run(cmd, maxStdout, maxStderr)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
 		if len(msg) > 2000 {
 			msg = msg[:2000] + "..."
 		}
 		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, msg)
 	}
-	return stdout.Bytes(), nil
+	return stdout, nil
 }
 
 type subject struct {
