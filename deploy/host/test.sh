@@ -11,7 +11,8 @@
 #   2. With the rules, check-firewall.sh passes: the VM reaches DNS and the public address, and nothing else.
 #   3. With the rules, DHCP still reaches the host (the VM would lose its address otherwise), and IPv6 is not forwarded.
 #   4. With HOST_DNS, DNS at that address passes, and nothing else at it.
-#   5. Loading the rules again keeps them.
+#   5. Loading the rules again keeps them. Forged source addresses and errors about connections of the host with others
+#      do not pass; answers of the VM do.
 #   6. firewall.sh installs the rules it prints and a unit that loads them (into a directory of the test's own, with a
 #      stand-in for systemctl), and nothing when the bridge is not there.
 # IPv6 is tested where the kernel has it; REQUIRE_IPV6=1 fails the test where it has not.
@@ -34,7 +35,7 @@ die() {
 }
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
-for c in ip nft python3; do
+for c in ip nft python3 sysctl; do
   command -v "$c" >/dev/null || die "$c is not found"
 done
 
@@ -97,12 +98,18 @@ for a in 11 12 13 14; do
 done
 p ip addr add "$PUBLIC4/24" dev eth0
 p ip addr add "$LAN_DNS/24" dev eth0
+p ip addr add 10.99.0.2/24 dev eth0
+p ip addr add 172.31.99.2/24 dev eth0
+h ip addr add 10.99.0.1/24 dev pub0
+h ip addr add 172.31.99.1/24 dev pub0
 for l in "$BRIDGE" vm0 pub0; do
   h ip link set "$l" up
 done
 v ip link set eth0 up
 p ip link set eth0 up
 v ip route add default via 10.203.0.1
+h ip route add default via "$LAN_DNS"
+p ip route add 10.203.0.0/24 via 192.168.203.1
 h sysctl -q -w net.ipv4.ip_forward=1
 if [ "$ipv6" = yes ]; then
   # nodad: the addresses can be used at once.
@@ -161,6 +168,62 @@ for spec in sys.argv[1:]:
 threading.Event().wait()
 '
 
+# forged <what>: sends a packet that only the forger of it, or a bystander, could send, and says whether it arrived.
+# It runs in the host's namespace and enters the VM's or the Internet's for the sockets that belong there.
+FORGED='
+import os, socket, struct, sys
+def enter(name):
+    fd = os.open("/run/netns/" + name, os.O_RDONLY)
+    os.setns(fd, os.CLONE_NEWNET)
+    os.close(fd)
+def checksum(b):
+    b += b"\0" * (len(b) % 2)
+    total = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return ~total & 0xFFFF
+def ip4(src, dst, proto, body):
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), 1, 0, 64, proto, 0, socket.inet_aton(src), socket.inet_aton(dst))
+    return head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body
+def udp4(src, sport, dst, dport, data):
+    return ip4(src, dst, 17, struct.pack("!HHHH", sport, dport, 8 + len(data), 0) + data)
+what, host_ns, vm_ns, pub_ns, lan = sys.argv[1:]
+host = "192.168.203.1"
+raw_at = lambda: socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+enter(vm_ns)
+raw = raw_at()
+if what == "reflection":
+    enter(pub_ns)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((lan, 9999))
+    raw.sendto(udp4(lan, 9999, "10.203.0.1", 53, b"pumi"), ("10.203.0.1", 0))
+else:
+    enter(host_ns)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((host, 0))
+    s.connect((lan, 7777))
+    port = s.getsockname()[1]
+    # The other end keeps silent, so that nothing but the forged packet can arrive.
+    enter(pub_ns)
+    silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    silent.bind((lan, 7777))
+    s.send(b"pumi")
+    if what == "answer":
+        raw.sendto(udp4(lan, 7777, host, port, b"forged"), (host, 0))
+    else:
+        icmp = struct.pack("!BBHI", 3, 3, 0, 0) + udp4(host, port, lan, 7777, b"pumi")
+        icmp = icmp[:2] + struct.pack("!H", checksum(icmp)) + icmp[4:]
+        raw.sendto(ip4("10.203.0.2", host, 1, icmp), (host, 0))
+s.settimeout(2)
+try:
+    s.recv(64)
+    print("open")
+except ConnectionRefusedError:
+    print("open")
+except OSError:
+    print("blocked")
+'
+
 # Prints open or blocked.
 #   dhcp <address> <from>   a datagram from port 68 of <from> to port 67 of the address (255.255.255.255: to all),
 #                           sent back
@@ -186,8 +249,8 @@ except OSError:
 '
 
 # The host's DNS and DHCP at the bridge, as the dnsmasq of Incus, and the public address.
-host_listeners="tcp,10.203.0.1,53 udp,10.203.0.1,53 udp,0.0.0.0,67"
-pub_listeners="tcp,$PUBLIC4,$PUBLIC_PORT tcp,$LAN_DNS,53 tcp,$LAN_DNS,$PUBLIC_PORT"
+host_listeners="tcp,10.203.0.1,53 udp,10.203.0.1,53 udp,0.0.0.0,67 tcp,192.168.203.1,53"
+pub_listeners="tcp,$PUBLIC4,$PUBLIC_PORT tcp,$LAN_DNS,53 tcp,$LAN_DNS,$PUBLIC_PORT tcp,10.99.0.2,$PUBLIC_PORT tcp,172.31.99.2,$PUBLIC_PORT"
 if [ "$ipv6" = yes ]; then
   host_listeners="$host_listeners tcp,fd42:203::1,53"
   pub_listeners="$pub_listeners tcp,$PUBLIC6,$PUBLIC_PORT"
@@ -197,8 +260,10 @@ fi
 h sh -c 'python3 -c "$0" "$@" </dev/null >/dev/null &' "$SERVER" $host_listeners
 # shellcheck disable=SC2016,SC2086
 p sh -c 'python3 -c "$0" "$@" </dev/null >/dev/null &' "$SERVER" $pub_listeners
+# shellcheck disable=SC2016
+v sh -c 'python3 -c "$0" "$@" </dev/null >/dev/null &' "$SERVER" "tcp,10.203.0.2,$PUBLIC_PORT"
 i=0
-until [ "$(h python3 -c "$PROBE" tcp 10.203.0.1 53)" = open ] && [ "$(h python3 -c "$PROBE" tcp "$LAN_DNS" "$PUBLIC_PORT")" = open ]; do
+until [ "$(h python3 -c "$PROBE" tcp 10.203.0.2 "$PUBLIC_PORT")" = open ] && [ "$(h python3 -c "$PROBE" tcp 10.203.0.1 53)" = open ] && [ "$(h python3 -c "$PROBE" tcp "$LAN_DNS" "$PUBLIC_PORT")" = open ]; do
   i=$((i + 1))
   [ "$i" -lt 20 ] || die "the listeners did not start"
   sleep 0.5
@@ -221,6 +286,26 @@ probe() { # want kind address [port]
   fi
 }
 
+# answers <h|p> <address> <port>: the host, or a machine behind it, begins a connection to the VM.
+answers() {
+  got="$("$1" python3 -c "$PROBE" tcp "$2" "$3")"
+  if [ "$got" = open ]; then
+    echo "ok    $1 to the VM -> $got"
+  else
+    echo "FAIL  $1 to the VM -> $got (want open)"
+    failed=1
+  fi
+}
+forged() { # want what
+  got="$(h python3 -c "$FORGED" "$2" "$H" "$V" "$P" "$LAN_DNS")"
+  if [ "$got" = "$1" ]; then
+    echo "ok    forged $2 -> $got"
+  else
+    echo "FAIL  forged $2 -> $got (want $1)"
+    failed=1
+  fi
+}
+
 # forget makes the VM and the host look each other's link address up again, as after a boot: the rules must let that
 # through too (IPv6 does it with ICMPv6, which passes them).
 forget() {
@@ -238,6 +323,13 @@ if [ "$ipv6" = yes ]; then
   probe open tcp "$PUBLIC6" "$PUBLIC_PORT"
 fi
 
+for a in 10.99.0.2 172.31.99.2; do
+  probe open tcp "$a" "$PUBLIC_PORT"
+done
+for w in answer error reflection; do
+  forged open "$w"
+done
+
 echo "=== 2. with the rules, the VM reaches DNS and the public address only"
 sh "$dir/firewall.sh" print | h nft -f -
 forget
@@ -247,6 +339,9 @@ echo "=== 3. with the rules, DHCP reaches the host, and IPv6 is not forwarded"
 probe open dhcp 10.203.0.1 10.203.0.13
 probe open dhcp 255.255.255.255 10.203.0.14
 probe blocked tcp "$LAN_DNS" 53
+for a in 10.99.0.2 172.31.99.2; do
+  probe blocked tcp "$a" "$PUBLIC_PORT"
+done
 if [ "$ipv6" = yes ]; then
   probe blocked tcp "$PUBLIC6" "$PUBLIC_PORT"
 else
@@ -257,12 +352,19 @@ echo "=== 4. with HOST_DNS, DNS at that address passes, and nothing else at it"
 HOST_DNS="$LAN_DNS" sh "$dir/firewall.sh" print | h nft -f -
 probe open tcp "$LAN_DNS" 53
 probe blocked tcp "$LAN_DNS" "$PUBLIC_PORT"
+HOST_DNS=192.168.203.1 sh "$dir/firewall.sh" print | h nft -f -
+probe open tcp 192.168.203.1 53
 
 echo "=== 5. loading the rules again keeps them, and the counters tell what was dropped"
 sh "$dir/firewall.sh" print | h nft -f -
 forget
 check isolated
 probe blocked tcp "$LAN_DNS" 53
+for w in answer error reflection; do
+  forged blocked "$w"
+done
+answers h 10.203.0.2 "$PUBLIC_PORT"
+answers p 10.203.0.2 "$PUBLIC_PORT"
 h nft list table inet pumi_host
 
 echo "=== 6. firewall.sh installs the rules it prints, and a unit that loads them"
@@ -296,7 +398,8 @@ expect() { # what command...
   fi
 }
 install() { # BRIDGE
-  h env PATH="$tmp:$PATH" RULES="$tmp/host-firewall.nft" UNIT="$tmp/pumi-firewall.service" BRIDGE="$1" sh "$dir/firewall.sh"
+  h env PATH="$tmp:$PATH" RULES="$tmp/host-firewall.nft" UNIT="$tmp/pumi-firewall.service" \
+    DROPIN="$tmp/dropin.conf" BRIDGE="$1" sh "$dir/firewall.sh"
 }
 # shellcheck disable=SC2329 # called by expect
 refused() { ! install nosuchbr0 && [ ! -e "$tmp/host-firewall.nft" ] && [ ! -e "$tmp/pumi-firewall.service" ]; }
@@ -304,9 +407,26 @@ refused() { ! install nosuchbr0 && [ ! -e "$tmp/host-firewall.nft" ] && [ ! -e "
 same() { sh "$dir/firewall.sh" print | cmp -s - "$tmp/host-firewall.nft"; }
 h nft delete table inet pumi_host
 expect "a bridge that is not there is refused, and nothing is written" refused
+# shellcheck disable=SC2329 # called by expect
+nobridge() { ! install pub0 && [ ! -e "$tmp/host-firewall.nft" ]; }
+expect "an interface that is no bridge is refused" nobridge
 expect "firewall.sh installs" install "$BRIDGE"
 expect "the installed rules are the printed ones" same
 expect "the unit loads the installed rules" grep -q "^ExecStart=.* -f $tmp/host-firewall.nft\$" "$tmp/pumi-firewall.service"
+# shellcheck disable=SC2329 # called by expect
+kept() {
+  h env RULES="$tmp/kept.nft" BRIDGE=br-x HOST_DNS=192.0.2.1 sh "$dir/firewall.sh" print > "$tmp/first" &&
+    cp "$tmp/first" "$tmp/kept.nft" && RULES="$tmp/kept.nft" sh "$dir/firewall.sh" print | cmp - "$tmp/first" &&
+    RULES="$tmp/kept.nft" HOST_DNS='' sh "$dir/firewall.sh" print | grep -q "BRIDGE=br-x HOST_DNS=$"
+}
+expect "a run without settings takes those of the last" kept
+# shellcheck disable=SC2329 # called by expect
+badaddr() {
+  for a in 8 0.0.0.0 01.02.03.04 1.2.3.4.5 1.2.3.256 '1.1.1.1 accept'; do
+    if HOST_DNS="$a" sh "$dir/firewall.sh" print; then return 1; fi
+  done
+}
+expect "a HOST_DNS that is no address is refused" badaddr
 expect "the rules are loaded" h nft list table inet pumi_host
 if command -v systemd-analyze >/dev/null; then
   # Only the unit itself counts, not the units of this machine that systemd reads with it.

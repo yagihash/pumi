@@ -48,7 +48,7 @@ func TestRun(t *testing.T) {
 		{name: "unknown command", args: []string{"-config", cfg, "delete"}, wantCode: 2, wantStderr: "unknown command"},
 		{name: "delete: no repository", args: []string{"delete-scale-set", "-config", cfg, "-scale-set", "tuna-test"}, wantCode: 2, wantStderr: "-repository must be owner/name"},
 		{name: "delete: no scale set", args: []string{"delete-scale-set", "-config", cfg, "-repository", "yagihash/rivus"}, wantCode: 2, wantStderr: "-scale-set must be"},
-		{name: "delete: bad config", args: []string{"delete-scale-set", "-config", filepath.Join(t.TempDir(), "none.json"), "-repository", "yagihash/rivus", "-scale-set", "tuna-test"}, wantCode: exitConfig, wantStderr: "configuration"},
+		{name: "delete: bad config", args: []string{"delete-scale-set", "-config", filepath.Join(t.TempDir(), "none.json"), "-repository", "o/r", "-scale-set", "example"}, wantCode: exitConfig, wantStderr: "configuration"},
 		{name: "delete: target", args: []string{"delete-scale-set", "-config", cfg, "-repository", "yagihash/pumi", "-scale-set", "tuna-test", "-force"}, wantCode: 2, wantStderr: "target in the configuration"},
 		{name: "delete: extra argument", args: []string{"delete-scale-set", "-config", cfg, "-repository", "yagihash/rivus", "-scale-set", "tuna-test", "now"}, wantCode: 2, wantStderr: "unexpected arguments"},
 		{name: "delete: unknown flag", args: []string{"delete-scale-set", "-check"}, wantCode: 2, wantStderr: "flag provided but not defined"},

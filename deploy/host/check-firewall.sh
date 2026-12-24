@@ -13,8 +13,11 @@
 # It tells what the VM can reach, whichever rules of the host see to it: it passes on a host that keeps the VM away by
 # other rules than deploy/host/firewall.sh's, and says so.
 #
+# It cannot try every address: of the network the host is in, it probes the host's own address there, and the router with
+# an echo request if the router answers the host.
+#
 # When it ends, it stops the listeners and removes the namespace (pumi-fwcheck) and its interface (pumi-fwcheck0). A
-# run that was killed leaves them; the next run removes them first.
+# run that was killed leaves them: the listeners end by themselves within 10 minutes, the next run removes the rest.
 #
 # Settings, from the environment:
 #   INSTANCE     the Runner VM (pumi-runner)
@@ -78,7 +81,8 @@ for spec in sys.argv[1:]:
     if kind == "tcp":
         s.listen()
     threading.Thread(target=tcp if kind == "tcp" else udp, args=(s,), daemon=True).start()
-threading.Event().wait()
+# Not for ever, should nobody stop it.
+threading.Event().wait(600)
 '
 
 # Prints open (an answer came), refused (the peer said no: it is in reach) or blocked.
@@ -155,8 +159,15 @@ bridge4="$(ip -4 -o addr show dev "$BRIDGE" 2>/dev/null | awk '{ sub("/.*", "", 
 # IPv6 is probed when the bridge gives the VM a way with it.
 bridge6="$(ip -6 -o addr show dev "$BRIDGE" scope global 2>/dev/null | awk '{ sub("/.*", "", $4); print $4; exit }')"
 
+# The address the host has in the network it is in, and the router there.
+router="$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')"
+lan4=''
+if [ -n "$router" ]; then
+  lan4="$(ip -4 -o route get "$router" | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')"
+fi
+
 trap cleanup EXIT
-trap 'exit 1' INT TERM
+trap 'exit 1' HUP INT TERM
 cleanup
 ip netns add "$NETNS"
 ip link add "$LINK" type veth peer name eth0 netns "$NETNS"
@@ -167,6 +178,9 @@ ip -n "$NETNS" link set lo up
 ip -n "$NETNS" link set eth0 up
 ip -n "$NETNS" route add default via "$HOST4"
 host_listeners="tcp,$bridge4,$PORT tcp,$HOST4,$PORT tcp,$HOST4,53 udp,$HOST4,53"
+if [ -n "$lan4" ]; then
+  host_listeners="$host_listeners tcp,$lan4,$PORT"
+fi
 peer_listeners="tcp,$PEER4,$PORT udp,$PEER4,$PORT"
 if [ -n "$bridge6" ]; then
   # nodad: the addresses can be used at once.
@@ -191,10 +205,13 @@ until [ "$(python3 -c "$PROBE" tcp "$bridge4" "$PORT")" = open ] &&
   { [ -z "$bridge6" ] || [ "$(python3 -c "$PROBE" tcp "$PEER6" "$PORT")" = open ]; }; do
   i=$((i + 1))
   if [ "$i" -ge 20 ]; then
-    die "the listeners of the check did not start (is port $PORT or $HOST4 in use? set CHECK_PORT)"
+    die "the listeners of the check did not start (is port $PORT in use? set CHECK_PORT; or port 53 at every address?)"
   fi
   sleep 0.5
 done
+if ! kill -0 "$host_pid" 2>/dev/null || ! kill -0 "$peer_pid" 2>/dev/null; then
+  die "a listener of the check ended: is port $PORT in use, by an earlier run that was killed? set CHECK_PORT, or wait 10 minutes"
+fi
 
 echo "== EXPECT=$EXPECT vm=\"$VM_EXEC\" bridge=$BRIDGE ($bridge4${bridge6:+, $bridge6})"
 if [ "$EXPECT" = isolated ] && command -v nft >/dev/null && ! nft list table inet pumi_host >/dev/null 2>&1; then
@@ -235,6 +252,15 @@ echo "-- a machine next to the host"
 probe "$closed" tcp "$PEER4" "$PORT"
 probe "$closed" udp "$PEER4" "$PORT"
 probe "$closed" icmp "$PEER4"
+if [ -n "$lan4" ]; then
+  echo "-- the network the host is in"
+  probe "$closed" tcp "$lan4" "$PORT"
+  if [ "$(python3 -c "$PROBE" icmp "$router")" = open ]; then
+    probe "$closed" icmp "$router"
+  else
+    echo "skip  icmp $router: the router does not answer the host either"
+  fi
+fi
 if [ -n "$bridge6" ]; then
   echo "-- IPv6"
   probe reach tcp "$bridge6" 53

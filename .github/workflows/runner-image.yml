@@ -183,7 +183,8 @@ jobs:
         run: |
           set -euo pipefail
           for _ in 1 2 3 4 5 6; do
-            if gh attestation verify "oci://${REPOSITORY}@${DIGEST}" --repo "$GITHUB_REPOSITORY" \
+            # From the registry, as pumi does it.
+            if gh attestation verify "oci://${REPOSITORY}@${DIGEST}" --bundle-from-oci --repo "$GITHUB_REPOSITORY" \
                 --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/runner-image.yml" \
                 --source-ref refs/heads/main --deny-self-hosted-runners; then
               docker logout ghcr.io
@@ -213,6 +214,16 @@ jobs:
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest: ${DIGEST}"; exit 1; }
           printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Re-running this job of an older run must not take latest back to its image.
+          created() { skopeo inspect --format '{{.Created.Unix}}' "docker://${REPOSITORY}$1"; }
+          if skopeo inspect --raw "docker://${REPOSITORY}:latest" >/dev/null 2>&1; then
+            now="$(created :latest)"
+            this="$(created "@${DIGEST}")"
+            if [ "$this" -lt "$now" ]; then
+              echo "::error::latest is a newer image than ${DIGEST}; it is left as it is"
+              exit 1
+            fi
+          fi
           # latest points to the same manifest, so the attestation of the digest is the one of latest.
           skopeo copy --preserve-digests "docker://${REPOSITORY}@${DIGEST}" "docker://${REPOSITORY}:latest"
           latest="$(skopeo inspect --format '{{.Digest}}' "docker://${REPOSITORY}:latest")"

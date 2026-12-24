@@ -114,13 +114,11 @@ tag; see [Rebuilding the Runner VM](#rebuilding-the-runner-vm) and
 the checkout of its tag on the host:
 
 ```sh
-sudo head -3 /etc/pumi/host-firewall.nft   # the settings of the last run: BRIDGE, HOST_DNS
-env BRIDGE=incusbr0 HOST_DNS= sh deploy/host/firewall.sh print | sudo diff - /etc/pumi/host-firewall.nft
+sudo sh deploy/host/firewall.sh print | sudo diff - /etc/pumi/host-firewall.nft
 ```
 
-If they differ, run `firewall.sh` again with the same settings (`sudo env BRIDGE=... HOST_DNS=... sh
-deploy/host/firewall.sh`: it replaces the rules in one step, without a moment in which they are off), and
-`sudo sh deploy/host/check-firewall.sh` after it.
+If they differ, run `sudo sh deploy/host/firewall.sh` again (it keeps the settings of the last run, and replaces the rules
+in one step, without a moment in which they are off), and `sudo sh deploy/host/check-firewall.sh` after it.
 
 ## Renewing the App key
 

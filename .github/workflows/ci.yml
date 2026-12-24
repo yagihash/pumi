@@ -168,7 +168,7 @@ jobs:
           sudo env EXPECT=open sh deploy/vm/check-isolation.sh
 
   # The host's firewall for the Runner VM, without a host: the rules of firewall.sh and check-firewall.sh in network
-  # namespaces that stand for the host, the VM and the Internet. Nothing of the runner's own network is changed.
+  # namespaces that stand for the host, the VM and the Internet. The second step installs the rules on the runner itself.
   host-firewall:
     needs: changes
     if: needs.changes.outputs.host == 'true'
@@ -194,6 +194,8 @@ jobs:
           nft --version
       - name: The VM reaches DHCP, DNS and public IPv4 addresses, and nothing else of the host or next to it
         run: sudo env REQUIRE_IPV6=1 sh deploy/host/test.sh
+      - name: The rules stay loaded while nftables.service comes and goes
+        run: sudo env DISPOSABLE=1 sh deploy/host/test-unit.sh
 
   check-actions-security:
     needs: changes

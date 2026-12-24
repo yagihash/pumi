@@ -16,16 +16,20 @@
 # that deploy/vm/rebuild.sh builds beside the old one included.
 #
 # Not covered: other instances on the same bridge. Frames between two ports of a bridge do not pass these rules; give
-# the Runner VM a bridge of its own if the host runs other instances.
+# the Runner VM a bridge of its own if the host runs other instances. (With br_netfilter loaded, as docker does, they do
+# pass them, and are dropped.) Nor the network the host is in where its addresses are public ones, such as the public
+# address of its router.
 #
-# Settings, from the environment (sudo env BRIDGE=... sh deploy/host/firewall.sh). They are not kept from one run to
-# the next: give them each time. The first lines of the installed rules name the ones of the last run.
+# Settings, from the environment (sudo env BRIDGE=... sh deploy/host/firewall.sh). One that is not given is the one of
+# the last run, which the first lines of the installed rules name (HOST_DNS= takes HOST_DNS away again).
 #   BRIDGE    the bridge of Incus that the Runner VM is on (incusbr0)
 #   HOST_DNS  one more IPv4 address where the VM may reach DNS: the one given to deploy/vm/provision.sh as HOST_DNS,
 #             if it is not the bridge's own address (none)
 #
-# It writes /etc/pumi/host-firewall.nft and /etc/systemd/system/pumi-firewall.service, which loads the rules before the
-# network comes up at boot. To take it all away again:
+# It writes /etc/pumi/host-firewall.nft, /etc/systemd/system/pumi-firewall.service, which loads the rules before the
+# network comes up at boot, and a drop-in for nftables.service, which loads them again when that service flushed them.
+# To take it all away again:
+#   sudo rm /etc/systemd/system/nftables.service.d/pumi-firewall.conf
 #   sudo systemctl disable --now pumi-firewall.service
 #   sudo rm /etc/systemd/system/pumi-firewall.service /etc/pumi/host-firewall.nft && sudo systemctl daemon-reload
 #
@@ -33,11 +37,15 @@
 # deploy/host/check-firewall.sh checks from the VM that they hold.
 set -eu
 
-BRIDGE="${BRIDGE:-incusbr0}"
-HOST_DNS="${HOST_DNS:-}"
-# deploy/host/test.sh sets these two, to install into a directory of its own.
+# deploy/host/test.sh sets these three, to install into a directory of its own.
 RULES="${RULES:-/etc/pumi/host-firewall.nft}"
 UNIT="${UNIT:-/etc/systemd/system/pumi-firewall.service}"
+DROPIN="${DROPIN:-/etc/systemd/system/nftables.service.d/pumi-firewall.conf}"
+
+last() { sed -n "s/^# settings:.* $1=\\([^ ]*\\).*/\\1/p" "$RULES" 2>/dev/null || true; }
+BRIDGE="${BRIDGE:-$(last BRIDGE)}"
+BRIDGE="${BRIDGE:-incusbr0}"
+HOST_DNS="${HOST_DNS-$(last HOST_DNS)}"
 
 case "$BRIDGE" in
   *[!A-Za-z0-9_.-]* | '' | ????????????????*)
@@ -46,12 +54,12 @@ case "$BRIDGE" in
     ;;
 esac
 
-case "$HOST_DNS" in
-  *[!0-9.]*)
-    echo "firewall.sh: HOST_DNS must be an IPv4 address: $HOST_DNS" >&2
-    exit 2
-    ;;
-esac
+if [ -n "$HOST_DNS" ] && ! printf '%s\n' "$HOST_DNS" | awk -F. '
+  { ok = NF == 4 && NR == 1; for (i = 1; i <= NF; i++) if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > 255) ok = 0 }
+  END { exit !(ok && $1 > 0) }'; then
+  echo "firewall.sh: HOST_DNS must be an IPv4 address: $HOST_DNS" >&2
+  exit 2
+fi
 # With HOST_DNS, DNS at that address passes too, whether it is an address of the host or one behind it.
 dns_rule='# HOST_DNS is not set: DNS at no other address.'
 if [ -n "$HOST_DNS" ]; then
@@ -83,8 +91,12 @@ table inet pumi_host {
 
   # From the Runner VM to the host itself.
   chain vm_to_host {
-    # Answers to what the host began.
-    ct state established,related accept
+    # A source address that the host would not answer to over this bridge is forged: it could pass for a machine the host
+    # talks to, or make the host answer to one.
+    fib saddr . iif oif missing counter drop
+    # Answers to what the host began from its address on the bridge, and errors about it. An error about another
+    # connection of the host is not the VM's to report.
+    fib daddr . iif type local ct state established,related accept
     udp sport 68 udp dport 67 accept
     udp sport 546 udp dport 547 accept
     # DNS at the address the bridge has, not at another address of the host.
@@ -97,7 +109,8 @@ table inet pumi_host {
 
   # From the Runner VM to anything else, through the host.
   chain vm_to_others {
-    ct state established,related accept
+    fib saddr . iif oif missing counter drop
+    ct state established accept
     ${dns_rule}
     ip daddr \$NON_PUBLIC4 counter drop
     meta nfproto ipv6 counter reject with icmpv6 type admin-prohibited
@@ -130,17 +143,21 @@ if ! ip link show dev "$BRIDGE" >/dev/null 2>&1; then
   echo "firewall.sh: no interface $BRIDGE on this host; set BRIDGE to the bridge of the Runner VM (incus network list)" >&2
   exit 1
 fi
+# On the interface of the network the host is in, the rules would keep everyone from the host, SSH included.
+if [ ! -d "/sys/class/net/$BRIDGE/bridge" ] || ip route show default | grep -qw "dev $BRIDGE"; then
+  echo "firewall.sh: $BRIDGE is not a bridge for instances only (it is no bridge, or the host's way out)" >&2
+  exit 1
+fi
 
 umask 022
-mkdir -p "$(dirname "$RULES")"
+mkdir -p "$(dirname "$RULES")" "$(dirname "$DROPIN")"
 rules > "$RULES.new"
 # A file that does not load must not replace one that does.
 "$NFT" -c -f "$RULES.new"
 mv "$RULES.new" "$RULES"
 
 # Like the nftables.service of the distributions: before the network, so that the rules are there before Incus starts
-# the VM. If the host has nftables.service and its file flushes the whole ruleset, starting or reloading that service
-# takes this table away too: this unit is then started or reloaded after it, which loads the table again.
+# the VM.
 cat > "$UNIT" <<EOF
 [Unit]
 Description=pumi: the host's firewall for the Runner VM
@@ -150,8 +167,6 @@ Wants=network-pre.target
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
 After=nftables.service
-PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -164,12 +179,26 @@ ExecReload=${NFT} -f ${RULES}
 ExecStop=-${NFT} delete table inet pumi_host
 
 [Install]
-WantedBy=sysinit.target nftables.service
+WantedBy=sysinit.target
+EOF
+# If the host has nftables.service and its file flushes the whole ruleset (or its stop does), the table goes too. The
+# service then loads it again itself: this unit would not notice, as it is active already. A failure here does not fail
+# that service.
+cat > "$DROPIN" <<EOF
+# Written by pumi's deploy/host/firewall.sh.
+[Service]
+ExecStartPost=-${NFT} -f ${RULES}
+ExecReload=-${NFT} -f ${RULES}
+ExecStopPost=-${NFT} -f ${RULES}
 EOF
 systemctl daemon-reload
 systemctl enable pumi-firewall.service
 # A reload replaces the table in one transaction; a restart would take it away for a moment.
 systemctl reload-or-restart pumi-firewall.service
 
+if grep -qs '^[[:space:]]*flush ruleset' /etc/nftables.conf; then
+  echo "note: /etc/nftables.conf flushes the whole ruleset. The table is loaded again right after it, with a moment without"
+  echo "      it in between; to have none, add this as the last line of that file: include \"$RULES\""
+fi
 echo "== check"
 "$NFT" list table inet pumi_host

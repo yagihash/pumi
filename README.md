@@ -25,8 +25,8 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
 - The containers live in a VM, not on the host. The host reaches the VM only through `incus exec` (vsock); the VM has no
   network path to the host other than DHCP and DNS on incusbr0.
 - Network: the host's firewall ([`deploy/host/firewall.sh`](deploy/host/firewall.sh)) lets the VM reach DHCP and DNS at
-  the bridge's address and public IPv4 addresses, and nothing else: no other service of the host, no address of the
-  network the host is in, and no IPv6 beyond the host. [`deploy/host/check-firewall.sh`](deploy/host/check-firewall.sh)
+  the bridge's address and public IPv4 addresses, and nothing else: no other service of the host, no private address of
+  the network the host is in, and no IPv6 beyond the host. [`deploy/host/check-firewall.sh`](deploy/host/check-firewall.sh)
   checks this from the VM, and CI tests the rules in network namespaces. The VM's own firewall
   (`deploy/vm/provision.sh`) keeps containers away from the VM itself, from every non-public address, and from each
   other (a `bridge` table drops frames between two ports of podman's bridge).
@@ -148,7 +148,8 @@ to more than `max_runners` (the shared cap still holds; some targets then get fe
    sudo sh deploy/host/check-firewall.sh
    ```
    If the VM is not on incusbr0, give both the bridge (`sudo env BRIDGE=<name> sh ...`); if `provision.sh` got a
-   `HOST_DNS`, give `firewall.sh` the same (`sudo env HOST_DNS=<address> sh deploy/host/firewall.sh`).
+   `HOST_DNS`, give `firewall.sh` the same (`sudo env HOST_DNS=<address> sh deploy/host/firewall.sh`). `firewall.sh` keeps
+   these settings for its next runs.
 3. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`
 4. The App key, sealed with the TPM2, then delete the PEM:
    `systemd-creds encrypt --with-key=tpm2 --name=github-app-key key.pem /etc/credstore.encrypted/pumi-github-app-key`
@@ -305,24 +306,36 @@ loads a table, `inet pumi_host`, for everything that comes in at the bridge of I
 - To forward: public IPv4 addresses only. IPv6 is not forwarded: the IPv6 addresses of the machines next to the host are
   global ones, which no list of prefixes tells from the Internet's. It is refused, not dropped, so programs in the VM go
   on with IPv4 at once.
+- Packets with a source address that is not one of the bridge's network are dropped, so the VM cannot pass for another
+  machine.
 
 The table stands next to what the host has already (the table of Incus, ufw, docker): a packet that any table drops is
 dropped, so it opens nothing that is closed elsewhere and nothing elsewhere opens what it closes. The rules name the
 bridge, not the VM, so they hold for the VM that a [rebuild](#rebuilding-the-runner-vm) builds beside the old one too.
 `firewall.sh` writes `/etc/pumi/host-firewall.nft` and `pumi-firewall.service`, which loads it before the network comes
-up at boot (and again after `nftables.service` is started or reloaded, should its file flush the whole ruleset).
-`pumi.service` starts it with pumi if it is installed.
+up at boot; `pumi.service` starts it with pumi if it is installed. A drop-in makes `nftables.service` load it again
+whenever that service starts, reloads or stops, should its file flush the whole ruleset. That leaves a moment without
+the table; `include "/etc/pumi/host-firewall.nft"` as the last line of `/etc/nftables.conf` closes it (not needed if that
+file does not flush). `nft flush ruleset` by hand takes the table away until `systemctl restart pumi-firewall`.
 
 [`deploy/host/check-firewall.sh`](deploy/host/check-firewall.sh) probes from the VM what it can reach: for the time of
 the check it starts listeners on the host and a network namespace with a non-public address next to it. It tells what
-the VM can reach, whichever rules see to it, so it also tells whether rules made by hand already do the same.
+the VM can reach, whichever rules see to it, so it can be run before `firewall.sh` too. It is a sample: it does not try
+every address, nor forged ones.
 [`deploy/host/test.sh`](deploy/host/test.sh) tests the rules and the check without a host, in network namespaces; CI
 runs it.
 
-Not covered: other instances on the same bridge (frames between two ports of a bridge do not pass these rules). Give
-the Runner VM a bridge of its own if the host runs others. To take the firewall away again:
+Not covered:
+
+- Other instances on the same bridge: frames between two ports of a bridge do not pass these rules (with `br_netfilter`
+  loaded, as docker does, they do, and are dropped). Give the Runner VM a bridge of its own if the host runs others.
+- Public addresses that belong to the network the host is in, such as the public address of its router.
+- Names: the VM can ask the bridge's DNS server for whatever the host's DNS servers know.
+
+To take the firewall away again:
 
 ```sh
+sudo rm /etc/systemd/system/nftables.service.d/pumi-firewall.conf
 sudo systemctl disable --now pumi-firewall.service
 sudo rm /etc/systemd/system/pumi-firewall.service /etc/pumi/host-firewall.nft && sudo systemctl daemon-reload
 ```
