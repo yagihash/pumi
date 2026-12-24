@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -27,14 +28,18 @@ type targetRun struct {
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// ended is set when the target stopped being served by itself (its scale set is gone on GitHub). restartEnded then
+	// stops it and starts the target anew.
+	ended atomic.Bool
 }
 
 // targetHooks does the work of a targetSet that talks to GitHub and podman.
 type targetHooks interface {
 	// prepare makes the scale set of t and a scaler for it, and does not start anything.
 	prepare(ctx context.Context, t config.Target) (*targetRun, error)
-	// serve listens and reconciles for r until ctx is done.
-	serve(ctx context.Context, r *targetRun)
+	// serve listens and reconciles for r until ctx is done. It returns before that, and true, when the target cannot be
+	// served as it is any more and has to be started anew: its scale set is gone on GitHub.
+	serve(ctx context.Context, r *targetRun) (anew bool)
 	// retire is called after a target that is no longer wanted has stopped and its runners are removed.
 	retire(ctx context.Context, r *targetRun)
 }
@@ -50,10 +55,13 @@ type targetSet struct {
 
 	mu   sync.Mutex
 	runs map[string]*targetRun // by targetKey
+
+	// ended gets a value when a target stopped being served by itself, for the loop that calls restartEnded.
+	ended chan struct{}
 }
 
 func newTargetSet(h targetHooks, log *slog.Logger) *targetSet {
-	return &targetSet{hooks: h, log: log, runs: map[string]*targetRun{}}
+	return &targetSet{hooks: h, log: log, runs: map[string]*targetRun{}, ended: make(chan struct{}, 1)}
 }
 
 // add starts serving t, unless it is served already. The target is made ready until stop is done (pumi drains) or
@@ -78,11 +86,44 @@ func (s *targetSet) start(ctx, stop context.Context, t config.Target) error {
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
-	r.wg.Go(func() { s.hooks.serve(rctx, r) })
+	r.wg.Go(func() {
+		if s.hooks.serve(rctx, r) && rctx.Err() == nil {
+			r.ended.Store(true)
+			select {
+			case s.ended <- struct{}{}:
+			default:
+			}
+		}
+	})
 	s.mu.Lock()
 	s.runs[key] = r
 	s.mu.Unlock()
 	return nil
+}
+
+// restartEnded stops the targets that stopped being served by themselves, removes their runners, and starts them anew,
+// until stop is done. One that cannot be started is no longer served: whoever keeps the targets served starts it later.
+func (s *targetSet) restartEnded(ctx, stop context.Context) {
+	s.changing.Lock()
+	defer s.changing.Unlock()
+	for _, r := range s.list() {
+		if stop.Err() != nil {
+			return
+		}
+		if !r.ended.Load() {
+			continue
+		}
+		s.mu.Lock()
+		delete(s.runs, targetKey(r.t))
+		s.mu.Unlock()
+		r.log.Info("stopping the target and removing its runners, to start it anew")
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		stopRun(sctx, r)
+		cancel()
+		if err := s.start(ctx, stop, r.t); err != nil && stop.Err() == nil {
+			s.log.Error("start target anew; trying again later", "repository", r.t.Repository, "scale_set", r.t.ScaleSet, "error", err)
+		}
+	}
 }
 
 // stop stops serving r and removes its runners.

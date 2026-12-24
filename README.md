@@ -138,6 +138,10 @@ A target that cannot be started (its repository left the App's installation, Git
 the others. pumi logs `start target; trying again` at ERROR, serves the rest, and tries the target again: one of
 `targets` after 5 seconds and then twice as long each time, up to every 5 minutes; an auto target at the next refresh.
 
+A scale set that is deleted on GitHub while pumi serves it is made again. When the listener of a target has failed three
+times in a row, pumi looks the scale set up; if it is gone (or another one has its name), pumi logs `the scale set is
+gone on GitHub` at ERROR, removes the runners of the target, and starts the target anew.
+
 ### Stopping
 
 On SIGTERM (`systemctl stop` or `restart`, the shutdown of the host), pumi drains before it stops:

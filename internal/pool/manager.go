@@ -192,7 +192,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	}
 
 	var wg sync.WaitGroup
-	wg.Go(func() { m.retryTargets(ctx, loopCtx, minBackoff, maxBackoff) })
+	wg.Go(func() { m.keepTargets(ctx, loopCtx, minBackoff, maxBackoff) })
 	if m.cfg.AutoTargets.Enabled {
 		wg.Go(func() { m.removeExcluded(loopCtx) })
 	}
@@ -215,7 +215,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 }
 
 // startTargets starts the targets of the configuration. One that cannot be started (its repository left the
-// installation, GitHub refuses it for now) is logged and left to retryTargets: the others are served all the same.
+// installation, GitHub refuses it for now) is logged and left to keepTargets: the others are served all the same.
 // Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
 func (m *Manager) startTargets(ctx, loopCtx context.Context) {
 	for _, t := range m.cfg.Targets {
@@ -228,27 +228,40 @@ func (m *Manager) startTargets(ctx, loopCtx context.Context) {
 	}
 }
 
-// retryTargets starts the targets of the configuration that are not served, again and again until all are or loopCtx is
-// done. The wait between the tries starts at first and doubles up to most, so that a target that cannot be served for
-// long costs a few requests every few minutes.
-func (m *Manager) retryTargets(ctx, loopCtx context.Context, first, most time.Duration) {
+// keepTargets keeps the targets served until loopCtx is done. It starts anew the ones that stopped being served by
+// themselves (their scale set was gone on GitHub), and starts the ones of the configuration that are not served: they
+// failed to start, on start or anew. The wait between the tries of those starts at first and doubles up to most, so that
+// a target that cannot be served for long costs a few requests every few minutes. An auto target that is not served is
+// left to the refresh of the auto targets.
+func (m *Manager) keepTargets(ctx, loopCtx context.Context, first, most time.Duration) {
 	backoff := first
+	var next time.Time // when the targets left are tried; zero while none is left
 	for {
+		m.targets.restartEnded(ctx, loopCtx)
 		var left []config.Target
 		for _, t := range m.cfg.Targets {
 			if !m.targets.has(targetKey(t)) {
 				left = append(left, t)
 			}
 		}
-		if len(left) == 0 {
-			return
+		var retry <-chan time.Time
+		switch {
+		case len(left) == 0:
+			backoff, next = first, time.Time{}
+		case next.IsZero():
+			next = time.Now().Add(backoff + rand.N(backoff/2+1))
+			fallthrough
+		default:
+			retry = time.After(time.Until(next))
 		}
-		wait := backoff + rand.N(backoff/2+1)
 		select {
 		case <-loopCtx.Done():
 			return
-		case <-time.After(wait):
+		case <-m.targets.ended:
+			continue
+		case <-retry:
 		}
+		next = time.Time{}
 		backoff = min(backoff*2, most)
 		for _, t := range left {
 			if loopCtx.Err() != nil {
@@ -333,11 +346,19 @@ func (m *Manager) prepare(ctx context.Context, t config.Target) (*targetRun, err
 }
 
 // serve implements targetHooks.
-func (m *Manager) serve(ctx context.Context, r *targetRun) {
+func (m *Manager) serve(ctx context.Context, r *targetRun) bool {
+	// The reconciling ends with the listening: a target whose scale set is gone is stopped as a whole.
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var gone bool
 	var wg sync.WaitGroup
-	wg.Go(func() { m.listen(ctx, r) })
-	wg.Go(func() { m.reconcileLoop(ctx, r) })
+	wg.Go(func() {
+		defer stop()
+		gone = m.listen(sctx, r)
+	})
+	wg.Go(func() { m.reconcileLoop(sctx, r) })
 	wg.Wait()
+	return gone
 }
 
 // retire implements targetHooks: it deletes the scale set of an auto target that is no longer wanted, if the App can
@@ -505,30 +526,66 @@ func (m *Manager) retryLeftoversLoop(ctx context.Context) {
 	}
 }
 
-func (m *Manager) listen(ctx context.Context, r *targetRun) {
+// goneAfterFailures is how many times in a row the listener of a target fails before pumi looks whether its scale set
+// is still on GitHub.
+const goneAfterFailures = 3
+
+// listen runs the listener of r until ctx is done, and starts it again when it fails. It returns before that, and
+// true, when the scale set of r is gone on GitHub: no listener can be started for it then, and the target is started
+// anew, which makes the scale set again.
+func (m *Manager) listen(ctx context.Context, r *targetRun) bool {
 	owner, err := os.Hostname()
 	if err != nil || owner == "" {
 		owner = "pumi"
 	}
-	backoff := minBackoff
+	return listenUntilGone(ctx, r.log, minBackoff, maxBackoff,
+		func(ctx context.Context) error { return m.listenOnce(ctx, r, owner) },
+		func(ctx context.Context) bool { return scaleSetGone(ctx, r.client, r.t.ScaleSet, r.scaleSet.ID) })
+}
+
+// listenUntilGone calls once (a listener, which returns when it fails) again and again until ctx is done, with a wait
+// between the calls that starts at first and doubles up to most. After goneAfterFailures failures in a row it asks gone
+// after each wait, and returns true when gone does.
+func listenUntilGone(ctx context.Context, log *slog.Logger, first, most time.Duration, once func(context.Context) error, gone func(context.Context) bool) bool {
+	backoff := first
+	failures := 0
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := m.listenOnce(ctx, r, owner)
+		err := once(ctx)
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if time.Since(started) > 10*time.Minute {
-			backoff = minBackoff
+			backoff, failures = first, 0
 		}
-		wait := backoff + rand.N(backoff/2)
-		r.log.Error("listener stopped; restarting", "error", err, "in", wait.Round(time.Second))
+		failures++
+		wait := backoff + rand.N(backoff/2+1)
+		log.Error("listener stopped; restarting", "error", err, "in", wait.Round(time.Second))
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(wait):
 		}
-		backoff = min(backoff*2, maxBackoff)
+		backoff = min(backoff*2, most)
+		if failures >= goneAfterFailures && gone(ctx) {
+			log.Error("the scale set is gone on GitHub (it was deleted there); starting the target anew, which makes it again", "error", err)
+			return true
+		}
 	}
+	return false
+}
+
+type scaleSetGetter interface {
+	GetRunnerScaleSet(ctx context.Context, runnerGroupID int, name string) (*scaleset.RunnerScaleSet, error)
+}
+
+// scaleSetGone reports whether GitHub no longer has the scale set id under name: it was deleted there, or deleted and
+// made again. A lookup that fails tells nothing, and the scale set is taken to be there.
+func scaleSetGone(ctx context.Context, c scaleSetGetter, name string, id int) bool {
+	gctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	ss, err := c.GetRunnerScaleSet(gctx, defaultRunnerGroupID, name)
+	return err == nil && (ss == nil || ss.ID != id)
 }
 
 func (m *Manager) listenOnce(ctx context.Context, r *targetRun, owner string) error {

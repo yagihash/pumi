@@ -129,3 +129,82 @@ func TestCloseSessionHasItsOwnTime(t *testing.T) {
 		t.Fatalf("log lacks the failed close:\n%s", buf.String())
 	}
 }
+
+type fakeScaleSets struct {
+	ss  *scaleset.RunnerScaleSet
+	err error
+}
+
+func (f fakeScaleSets) GetRunnerScaleSet(context.Context, int, string) (*scaleset.RunnerScaleSet, error) {
+	return f.ss, f.err
+}
+
+func TestScaleSetGone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  fakeScaleSets
+		want bool
+	}{
+		{"still there", fakeScaleSets{ss: &scaleset.RunnerScaleSet{ID: 7}}, false},
+		{"deleted", fakeScaleSets{}, true},
+		{"deleted and made again", fakeScaleSets{ss: &scaleset.RunnerScaleSet{ID: 8}}, true},
+		// GitHub is down, or the App lost the repository: nothing is known, and the runners are kept.
+		{"lookup failed", fakeScaleSets{err: errors.New("boom")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scaleSetGone(t.Context(), tc.got, "pumi-small", 7); got != tc.want {
+				t.Fatalf("scaleSetGone = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The listener of a target is started again when it fails. Only when it failed a few times in a row does pumi look
+// whether the scale set is gone, and it gives up the target as it is only then.
+func TestListenUntilGone(t *testing.T) {
+	log, buf := jsonLog()
+	var calls, asked, askedAfter int
+	gone := false
+	once := func(context.Context) error {
+		calls++
+		return errors.New("no session")
+	}
+	isGone := func(context.Context) bool {
+		if asked == 0 {
+			askedAfter = calls
+		}
+		asked++
+		// Still there at first: the failures are of another kind, and the listener is started again.
+		if asked >= 3 {
+			gone = true
+		}
+		return gone
+	}
+	if !listenUntilGone(t.Context(), log, time.Millisecond, 2*time.Millisecond, once, isGone) {
+		t.Fatal("listenUntilGone = false, want true once the scale set is gone")
+	}
+	if askedAfter != goneAfterFailures || asked != 3 || calls != goneAfterFailures+2 {
+		t.Fatalf("looked for the scale set first after %d failures, %d times in all, with %d listeners started; want %d, 3 and %d",
+			askedAfter, asked, calls, goneAfterFailures, goneAfterFailures+2)
+	}
+	out := buf.String()
+	if strings.Count(out, `"msg":"listener stopped; restarting"`) != calls || !strings.Contains(out, `"msg":"the scale set is gone on GitHub`) {
+		t.Fatalf("log:\n%s", out)
+	}
+}
+
+func TestListenUntilGoneEndsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	once := func(ctx context.Context) error {
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	gone := func(context.Context) bool {
+		t.Error("looked for the scale set although the listener ended with its context")
+		return true
+	}
+	if listenUntilGone(ctx, discardLog(), time.Hour, time.Hour, once, gone) {
+		t.Fatal("listenUntilGone = true for a listener that was told to stop")
+	}
+}

@@ -28,13 +28,22 @@ type fakeHooks struct {
 	retired  []string
 	// onPrepare, if set, runs at the start of each prepare; an error it returns fails the prepare.
 	onPrepare func(ctx context.Context, t config.Target) error
+	// gone holds, by repository, a channel that is closed when the scale set of the target served is gone on GitHub.
+	gone map[string]chan struct{}
 }
 
 func newFakeHooks(t *testing.T) *fakeHooks {
 	return &fakeHooks{
 		t: t, cap: NewCapacity(10), rt: newFakeRuntime(), store: &fakeStore{recs: map[string]state.Runner{}},
-		failing: map[string]bool{}, serving: map[string]bool{},
+		failing: map[string]bool{}, serving: map[string]bool{}, gone: map[string]chan struct{}{},
 	}
+}
+
+// loseScaleSet makes the target of repository stop being served by itself, as when its scale set is gone on GitHub.
+func (f *fakeHooks) loseScaleSet(repository string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	close(f.gone[repository])
 }
 
 func (f *fakeHooks) prepare(ctx context.Context, t config.Target) (*targetRun, error) {
@@ -53,17 +62,27 @@ func (f *fakeHooks) prepare(ctx context.Context, t config.Target) (*targetRun, e
 	}
 	f.prepared = append(f.prepared, t.Repository)
 	f.serving[t.Repository] = true
+	f.gone[t.Repository] = make(chan struct{})
 	f.mu.Unlock()
 	s, _ := newSharedScaler(f.t, t, f.cap, f.rt, f.store)
 	s.Reconcile(ctx) // starts the min_idle runners here, so that the test need not wait for serve
 	return &targetRun{t: t, scaler: s, log: discardLog()}, nil
 }
 
-func (f *fakeHooks) serve(ctx context.Context, r *targetRun) {
-	<-ctx.Done()
+func (f *fakeHooks) serve(ctx context.Context, r *targetRun) bool {
+	f.mu.Lock()
+	gone := f.gone[r.t.Repository]
+	f.mu.Unlock()
+	anew := false
+	select {
+	case <-ctx.Done():
+	case <-gone:
+		anew = true
+	}
 	f.mu.Lock()
 	f.serving[r.t.Repository] = false
 	f.mu.Unlock()
+	return anew
 }
 
 func (f *fakeHooks) retire(_ context.Context, r *targetRun) {
@@ -253,30 +272,20 @@ func TestFailedTargetOfTheConfigurationIsTriedAgain(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		m.retryTargets(ctx, loopCtx, time.Millisecond, 5*time.Millisecond)
+		m.keepTargets(ctx, loopCtx, time.Millisecond, 5*time.Millisecond)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(buf.String(), `"msg":"start target; trying again","repository":"o/b"`) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the failed target was not tried again:\n%s", buf.String())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	select {
-	case <-done:
-		t.Fatal("the tries ended while a target was not served")
-	default:
-	}
+	defer func() {
+		stop()
+		<-done
+	}()
+	waitFor(t, "the failed target to be tried again", func() bool {
+		return strings.Contains(buf.String(), `"msg":"start target; trying again","repository":"o/b"`)
+	})
 
 	h.mu.Lock()
 	h.failing["o/b"] = false
 	h.mu.Unlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the tries did not end once every target was served")
-	}
-	stop()
+	waitFor(t, "the target to be served once it can be started", func() bool { return m.targets.has(targetKey(b)) })
 	if got, want := sortedKeys(m.targets), []string{"o/a/pumi-small", "o/b/pumi-small", "o/c/pumi-small"}; !slices.Equal(got, want) {
 		t.Fatalf("served %v, want %v", got, want)
 	}
@@ -288,24 +297,154 @@ func TestFailedTargetOfTheConfigurationIsTriedAgain(t *testing.T) {
 	}
 }
 
-func TestRetryTargetsEndsWhenDraining(t *testing.T) {
+// waitFor waits until ok holds, and fails the test when it does not within a few seconds.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited in vain for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestKeepTargetsEndsWhenDraining(t *testing.T) {
 	h := newFakeHooks(t)
 	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
 	m := &Manager{cfg: &config.Config{Targets: []config.Target{a}}, log: discardLog()}
 	m.targets = newTargetSet(h, discardLog())
-	h.failing["o/a"] = true
-	loopCtx, stop := context.WithCancel(t.Context())
+	for _, failing := range []bool{true, false} {
+		h.mu.Lock()
+		h.failing["o/a"] = failing
+		h.mu.Unlock()
+		if !failing {
+			if err := m.targets.add(t.Context(), t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			defer m.targets.stopAll(t.Context())
+		}
+		loopCtx, stop := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.keepTargets(t.Context(), loopCtx, time.Hour, time.Hour)
+		}()
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the loop went on after pumi was told to stop (a target not served: %v)", failing)
+		}
+	}
+}
+
+// A target whose scale set is gone on GitHub is stopped, its runners are removed, and it is started anew (which makes
+// the scale set again), while the other targets are served as before.
+func TestTargetWhoseScaleSetIsGoneIsStartedAnew(t *testing.T) {
+	h := newFakeHooks(t)
+	static := config.Target{Repository: "o/static", ScaleSet: "pumi-small", MinIdle: 1, MaxRunners: 2}
+	auto := config.Target{Repository: "o/auto", ScaleSet: "pumi-small", MinIdle: 1, MaxRunners: 2}
+	other := config.Target{Repository: "o/other", ScaleSet: "pumi-small", MinIdle: 1, MaxRunners: 2}
+	log, buf := jsonLog()
+	m := &Manager{cfg: &config.Config{Targets: []config.Target{static, other}}, log: log}
+	m.targets = newTargetSet(h, log)
+	ctx := t.Context()
+	defer m.targets.stopAll(ctx)
+	m.targets.apply(ctx, []config.Target{static, other, auto})
+	before := map[string]*targetRun{}
+	for _, r := range m.targets.list() {
+		before[r.t.Repository] = r
+	}
+	runnersBefore, _ := h.rt.List(ctx, static.ID())
+
+	loopCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		m.retryTargets(t.Context(), loopCtx, time.Hour, time.Hour)
+		m.keepTargets(ctx, loopCtx, time.Millisecond, 5*time.Millisecond)
 	}()
-	stop()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the tries went on after pumi was told to stop")
+	defer func() {
+		stop()
+		<-done
+	}()
+
+	// A target of the configuration and an auto target lose their scale sets.
+	for _, lost := range []config.Target{static, auto} {
+		h.loseScaleSet(lost.Repository)
+		waitFor(t, "the target "+lost.Repository+" to be started anew", func() bool {
+			for _, r := range m.targets.list() {
+				if r.t.Repository == lost.Repository {
+					return r != before[lost.Repository]
+				}
+			}
+			return false
+		})
 	}
+	h.mu.Lock()
+	prepared, retired, serving := slices.Clone(h.prepared), slices.Clone(h.retired), h.serving["o/static"] && h.serving["o/auto"] && h.serving["o/other"]
+	h.mu.Unlock()
+	if want := []string{"o/static", "o/other", "o/auto", "o/static", "o/auto"}; !slices.Equal(prepared, want) {
+		t.Fatalf("prepared %v, want %v: only the targets that lost their scale sets are made again", prepared, want)
+	}
+	if len(retired) != 0 || !serving {
+		t.Fatalf("retired %v, all served: %v; want the targets served again and none retired (its scale set is not to be deleted)", retired, serving)
+	}
+	for _, r := range m.targets.list() {
+		if r.t.Repository == "o/other" && r != before["o/other"] {
+			t.Fatal("a target that kept its scale set was started anew")
+		}
+	}
+	// The runners of the scale set that is gone are removed, and the target has new ones.
+	runnersAfter, _ := h.rt.List(ctx, static.ID())
+	if len(runnersBefore) != 1 || len(runnersAfter) != 1 || runnersAfter[0] == runnersBefore[0] {
+		t.Fatalf("runners of o/static: before %v, after %v; want the old one removed and a new one started", runnersBefore, runnersAfter)
+	}
+	if h.cap.Used() != 3 {
+		t.Fatalf("shared cap used %d, want 3: the slots of the removed runners were given back", h.cap.Used())
+	}
+	if strings.Contains(buf.String(), `"level":"ERROR"`) {
+		t.Fatalf("errors were logged:\n%s", buf.String())
+	}
+}
+
+// A target of the configuration that cannot be started anew is tried again like one that failed on start.
+func TestTargetThatCannotBeStartedAnewIsTriedAgain(t *testing.T) {
+	h := newFakeHooks(t)
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+	log, buf := jsonLog()
+	m := &Manager{cfg: &config.Config{Targets: []config.Target{a}}, log: log}
+	m.targets = newTargetSet(h, log)
+	ctx := t.Context()
+	defer m.targets.stopAll(ctx)
+	m.startTargets(ctx, ctx)
+
+	loopCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.keepTargets(ctx, loopCtx, time.Millisecond, 5*time.Millisecond)
+	}()
+	defer func() {
+		stop()
+		<-done
+	}()
+
+	h.mu.Lock()
+	h.failing["o/a"] = true
+	h.mu.Unlock()
+	h.loseScaleSet("o/a")
+	waitFor(t, "the tries to start the target anew", func() bool {
+		return strings.Contains(buf.String(), `"msg":"start target anew; trying again later"`) &&
+			strings.Contains(buf.String(), `"msg":"start target; trying again","repository":"o/a"`)
+	})
+	if m.targets.has(targetKey(a)) {
+		t.Fatal("the target is served although it could not be started")
+	}
+	h.mu.Lock()
+	h.failing["o/a"] = false
+	h.mu.Unlock()
+	waitFor(t, "the target to be served again", func() bool { return m.targets.has(targetKey(a)) })
 }
 
 // Two loops start targets. A target that both want at once is started by one of them only.
