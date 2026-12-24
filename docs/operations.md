@@ -108,8 +108,19 @@ Check both before the binary goes on the host.
    run for a while.
 
 The release archives hold the binary, `pumi.service` and `config.example.json` only. The VM scripts
-(`deploy/vm/`, `deploy/pumi-vm-rebuild.*`) come from a checkout of the same tag; see
-[Rebuilding the Runner VM](#rebuilding-the-runner-vm).
+(`deploy/vm/`, `deploy/pumi-vm-rebuild.*`) and the host's firewall (`deploy/host/`) come from a checkout of the same
+tag; see [Rebuilding the Runner VM](#rebuilding-the-runner-vm) and
+[The host's firewall](../README.md#the-hosts-firewall). To see whether the firewall's rules changed with a release, in
+the checkout of its tag on the host:
+
+```sh
+sudo head -3 /etc/pumi/host-firewall.nft   # the settings of the last run: BRIDGE, HOST_DNS
+env BRIDGE=incusbr0 HOST_DNS= sh deploy/host/firewall.sh print | sudo diff - /etc/pumi/host-firewall.nft
+```
+
+If they differ, run `firewall.sh` again with the same settings (`sudo env BRIDGE=... HOST_DNS=... sh
+deploy/host/firewall.sh`: it replaces the rules in one step, without a moment in which they are off), and
+`sudo sh deploy/host/check-firewall.sh` after it.
 
 ## Renewing the App key
 
@@ -462,6 +473,7 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | Runner containers in the VM | `sudo incus exec pumi-runner -- podman ps -a` (names `<scale_set>-<ID>-<random>`, labels `pumi.repository`, `pumi.scale_set`) |
 | A runner's own log | `sudo incus exec pumi-runner -- journalctl CONTAINER_NAME=<runner name>` (kept 7 days; see [Runner logs in the VM](#runner-logs-in-the-vm)) |
 | Is the VM up? | `sudo incus list pumi-runner` |
+| The host's firewall for the VM | `systemctl status pumi-firewall`, `sudo nft list table inet pumi_host` (the counters count what was dropped), and `sudo sh deploy/host/check-firewall.sh` from a checkout, which probes from the VM (about a minute; see [The host's firewall](../README.md#the-hosts-firewall)) |
 | The containers' AppArmor profile | `sudo incus exec pumi-runner -- grep pumi-runner /sys/kernel/security/apparmor/profiles` (see [AppArmor profile of the runners](#apparmor-profile-of-the-runners)) |
 | Runners pumi has registered | `sudo ls -l /var/lib/pumi/runners/` (one JSON file per runner; files of runners pumi no longer tracks are retried every 10 minutes) |
 | The runner image in use | `sudo incus exec pumi-runner -- podman images --digests` and `runner.image` of the configuration; with `runner.verify`, the last `runner image verified` record of the journal (`runner_image`) |

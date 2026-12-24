@@ -120,6 +120,11 @@ command -v incus >/dev/null || die "incus is not found"
 exec 9>/run/lock/pumi-vm-rebuild.lock
 flock --nonblock 9 || die "another rebuild is running"
 exists "$INSTANCE" || die "$INSTANCE does not exist; create it as in README.md first"
+# The VMs are behind the host's firewall (deploy/host/firewall.sh). The rebuild goes on without it; this is where a
+# host that lost it, or never had it, says so every week.
+if command -v nft >/dev/null && ! nft list table inet pumi_host >/dev/null 2>&1; then
+  log "warning: the host's firewall for the VM (the table inet pumi_host of deploy/host/firewall.sh) is not loaded"
+fi
 exists "$OLD" && die "$OLD exists, left by an earlier rebuild: see which VM works, and delete or rename the other"
 if exists "$NEXT"; then
   log "deleting $NEXT, left by an earlier rebuild"

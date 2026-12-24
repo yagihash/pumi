@@ -1,8 +1,10 @@
 [Unit]
 Description=pumi: ephemeral GitHub Actions runners
 Documentation=https://github.com/yagihash/pumi
-Wants=network-online.target
-After=network-online.target incus.service incus.socket
+# pumi-firewall.service is the host's firewall for the Runner VM (deploy/host/firewall.sh). It is loaded at boot by
+# itself; this starts it with pumi should it have been stopped. A host without it starts pumi all the same.
+Wants=network-online.target pumi-firewall.service
+After=network-online.target incus.service incus.socket pumi-firewall.service
 
 [Service]
 Type=exec

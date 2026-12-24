@@ -24,10 +24,14 @@ GitHub  <── HTTPS (outbound only) ──  pumi (host, systemd)
   when `runner.memory` and `runner.cpus` are set, as in [`deploy/config.example.json`](deploy/config.example.json).
 - The containers live in a VM, not on the host. The host reaches the VM only through `incus exec` (vsock); the VM has no
   network path to the host other than DHCP and DNS on incusbr0.
-- Network: the host's firewall lets the VM out to public addresses only; the VM's own firewall (`deploy/vm/provision.sh`) keeps
-  containers away from the VM itself, from every non-public address, and from each other (a `bridge` table drops frames
-  between two ports of podman's bridge). [`deploy/vm/check-isolation.sh`](deploy/vm/check-isolation.sh) checks this in
-  the VM, and CI runs it on a hosted runner.
+- Network: the host's firewall ([`deploy/host/firewall.sh`](deploy/host/firewall.sh)) lets the VM reach DHCP and DNS at
+  the bridge's address and public IPv4 addresses, and nothing else: no other service of the host, no address of the
+  network the host is in, and no IPv6 beyond the host. [`deploy/host/check-firewall.sh`](deploy/host/check-firewall.sh)
+  checks this from the VM, and CI tests the rules in network namespaces. The VM's own firewall
+  (`deploy/vm/provision.sh`) keeps containers away from the VM itself, from every non-public address, and from each
+  other (a `bridge` table drops frames between two ports of podman's bridge).
+  [`deploy/vm/check-isolation.sh`](deploy/vm/check-isolation.sh) checks this in the VM, and CI runs it on a hosted
+  runner.
 - AppArmor: `provision.sh` makes podman start containers with a profile of pumi's own, `pumi-runner`: podman's default
   profile with signal and ptrace rules for stacked labels added, and nothing else loosened. On Ubuntu 26.04 a container's
   label is stacked with crun's (`crun//&pumi-runner`), and podman's default profile then denies every signal inside the
@@ -130,13 +134,20 @@ to more than `max_runners` (the shared cap still holds; some targets then get fe
    `sudo incus exec pumi-runner -- sh < deploy/vm/check-isolation.sh` checks the containers' network afterwards.
    Containers may reach DNS only at the VM's default gateway (incusbr0). To use another address, pass
    `--env HOST_DNS=<address>` to `incus exec`.
-2. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`
-3. The App key, sealed with the TPM2, then delete the PEM:
+2. The host's firewall for the VM (it can be run again; see [The host's firewall](#the-hosts-firewall)):
+   ```
+   sudo sh deploy/host/firewall.sh
+   sudo sh deploy/host/check-firewall.sh
+   ```
+   If the VM is not on incusbr0, give both the bridge (`sudo env BRIDGE=<name> sh ...`); if `provision.sh` got a
+   `HOST_DNS`, give `firewall.sh` the same (`sudo env HOST_DNS=<address> sh deploy/host/firewall.sh`).
+3. A user for pumi: `useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups incus-admin pumi`
+4. The App key, sealed with the TPM2, then delete the PEM:
    `systemd-creds encrypt --with-key=tpm2 --name=github-app-key key.pem /etc/credstore.encrypted/pumi-github-app-key`
-4. `/etc/pumi/config.json`, the binary in `/usr/local/bin/pumi`, and [`deploy/pumi.service`](deploy/pumi.service).
+5. `/etc/pumi/config.json`, the binary in `/usr/local/bin/pumi`, and [`deploy/pumi.service`](deploy/pumi.service).
    With `runner.verify`, [gh](https://github.com/cli/cli#installation) (GitHub's own package; Ubuntu's is too old) on the host.
    `pumi -config /etc/pumi/config.json -check` validates the configuration.
-5. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
+6. `systemctl enable --now pumi`; `journalctl -u pumi -f` shows the runners and the jobs.
 
 Updates, renewing the App key, adding and removing targets, rebuilding the Runner VM, falling back to hosted runners, and
 the checks are in [`docs/operations.md`](docs/operations.md).
@@ -276,6 +287,38 @@ scripts/job-times.sh -R yagihash/rivus -l tuna-gate -l ubuntu-latest -s 2026-12-
 A wait much longer than `startup_ms` with `cap_wait_ms` near zero is spent on GitHub's side; a long `cap_wait_ms` or a
 non-zero `over_target_max` says a cap is too low.
 
+## The host's firewall
+
+A job that breaks out of its container is root in the Runner VM, and can then change the VM's own firewall. What keeps
+it from the host and from the network the host is in is the host: [`deploy/host/firewall.sh`](deploy/host/firewall.sh)
+loads a table, `inet pumi_host`, for everything that comes in at the bridge of Incus.
+
+- For the host itself: DHCP, and DNS at the bridge's own address. Nothing else, at none of the host's addresses.
+- To forward: public IPv4 addresses only. IPv6 is not forwarded: the IPv6 addresses of the machines next to the host are
+  global ones, which no list of prefixes tells from the Internet's. It is refused, not dropped, so programs in the VM go
+  on with IPv4 at once.
+
+The table stands next to what the host has already (the table of Incus, ufw, docker): a packet that any table drops is
+dropped, so it opens nothing that is closed elsewhere and nothing elsewhere opens what it closes. The rules name the
+bridge, not the VM, so they hold for the VM that a [rebuild](#rebuilding-the-runner-vm) builds beside the old one too.
+`firewall.sh` writes `/etc/pumi/host-firewall.nft` and `pumi-firewall.service`, which loads it before the network comes
+up at boot (and again after `nftables.service` is started or reloaded, should its file flush the whole ruleset).
+`pumi.service` starts it with pumi if it is installed.
+
+[`deploy/host/check-firewall.sh`](deploy/host/check-firewall.sh) probes from the VM what it can reach: for the time of
+the check it starts listeners on the host and a network namespace with a non-public address next to it. It tells what
+the VM can reach, whichever rules see to it, so it also tells whether rules made by hand already do the same.
+[`deploy/host/test.sh`](deploy/host/test.sh) tests the rules and the check without a host, in network namespaces; CI
+runs it.
+
+Not covered: other instances on the same bridge (frames between two ports of a bridge do not pass these rules). Give
+the Runner VM a bridge of its own if the host runs others. To take the firewall away again:
+
+```sh
+sudo systemctl disable --now pumi-firewall.service
+sudo rm /etc/systemd/system/pumi-firewall.service /etc/pumi/host-firewall.nft && sudo systemctl daemon-reload
+```
+
 ## Rebuilding the Runner VM
 
 Containers are removed after each job, but the VM (its image store, logs and packages) stays. So that a VM spoiled by an
@@ -284,7 +327,8 @@ escape from a container does not stay long, [`deploy/vm/rebuild.sh`](deploy/vm/r
 unattended-upgrades (03:30, and a reboot at 04:00).
 
 1. It builds `pumi-runner-next` beside the Runner VM and prepares it with `provision.sh`, while pumi goes on. If this fails,
-   it deletes `pumi-runner-next` and leaves the Runner VM and pumi as they are.
+   it deletes `pumi-runner-next` and leaves the Runner VM and pumi as they are. It logs a warning when
+   [the host's firewall](#the-hosts-firewall) is not loaded, and goes on.
 2. It stops pumi (which waits for the running jobs; see [Stopping](#stopping)), stops the Runner VM and renames it to `pumi-runner-old`, renames
    `pumi-runner-next` to `pumi-runner`, starts it and checks it again. If this fails, the old VM gets its name back and is
    started again, and so is pumi.
