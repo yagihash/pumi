@@ -218,6 +218,9 @@ journalctl -u pumi -o cat -n 50
 
 A target is `{"repository": "owner/name", "scale_set": "...", "min_idle": 0, "max_runners": 2}`; see the
 [README](../README.md#configuration). If `-check` fails, pumi is not restarted: fix the file, or put `config.json.prev` back.
+A pumi that is started with a configuration `-check` refuses exits with status 78, and systemd does not start it again
+(`RestartPreventExitStatus=78`): `systemctl status pumi` shows `status=78/CONFIG` until the file is fixed and pumi is
+started. After any other failure systemd starts pumi again every 15 s, as before.
 
 `-check` does not ask GitHub. Each target that started logs `scale set ready` and `listening for jobs`; one that could
 not be started (a mistyped repository, one the App is not installed on) logs `start target; trying again` at ERROR,

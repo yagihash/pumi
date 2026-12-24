@@ -20,6 +20,12 @@ var (
 	commit  = ""
 )
 
+// exitConfig is the exit status for a configuration that cannot be used (EX_CONFIG of sysexits.h; systemd shows it as
+// 78/CONFIG). It has a status of its own so that the unit can tell it from the others (RestartPreventExitStatus=):
+// starting pumi again does not mend its configuration. It must not be 2, which is also what the Go runtime exits with
+// after a panic, and pumi has to be started again then.
+const exitConfig = 78
+
 const usage = `usage:
   pumi [-config path] [-check] [-debug] [-version]
   pumi delete-scale-set [-config path] -repository owner/name -scale-set name [-force] [-debug]
@@ -82,7 +88,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Error("configuration", "path", *configPath, "error", err)
-		return 2
+		return exitConfig
 	}
 	if *check {
 		fmt.Fprintln(stdout, "configuration OK")
@@ -161,7 +167,7 @@ func runDeleteScaleSet(args []string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Error("configuration", "path", *configPath, "error", err)
-		return 2
+		return exitConfig
 	}
 	req := pool.DeleteRequest{Repository: *repository, ScaleSet: *scaleSet, Force: *force}
 	if err := req.Validate(cfg); err != nil {

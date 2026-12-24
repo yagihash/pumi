@@ -10,6 +10,10 @@ ExecStart=/usr/local/bin/pumi -config /etc/pumi/config.json
 LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/pumi-github-app-key
 Restart=on-failure
 RestartSec=15s
+# pumi exits with 78 when its configuration cannot be used: starting it again changes nothing, so the unit stays failed
+# until the file is fixed (pumi -check tells what is wrong). Not 2, which is also the status of a Go program that
+# panicked, and pumi is to be started again then.
+RestartPreventExitStatus=78
 KillMode=mixed
 # On SIGTERM pumi waits up to drain_timeout_seconds (default 120) for the running jobs, then removes the runners (up to
 # 45 s). Raise this with drain_timeout_seconds.
