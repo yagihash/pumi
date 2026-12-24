@@ -4,8 +4,10 @@ import "testing"
 
 func TestCapacity(t *testing.T) {
 	c := NewCapacity(2)
-	if !c.TryAcquire() || !c.TryAcquire() {
-		t.Fatal("could not take free slots")
+	for range 2 {
+		if !c.TryAcquire() {
+			t.Fatal("could not take a free slot")
+		}
 	}
 	if c.TryAcquire() {
 		t.Fatal("took a slot over the cap")

@@ -128,10 +128,10 @@ func TestAutoTargetsTargetsOverride(t *testing.T) {
 	}
 }
 
-// unavailable is an answer of the API that waiting may cure; notFound is one that it does not.
+// errUnavailable is an answer of the API that waiting may cure; errNotFound is one that it does not.
 var (
-	unavailable = fmt.Errorf("policy: %w", &github.StatusError{Method: "GET", Path: "/p", StatusCode: 502, Body: "bad gateway"})
-	notFound    = fmt.Errorf("policy: %w", &github.StatusError{Method: "GET", Path: "/p", StatusCode: 404, Body: "Not Found"})
+	errUnavailable = fmt.Errorf("policy: %w", &github.StatusError{Method: "GET", Path: "/p", StatusCode: 502, Body: "bad gateway"})
+	errNotFound    = fmt.Errorf("policy: %w", &github.StatusError{Method: "GET", Path: "/p", StatusCode: 404, Body: "Not Found"})
 )
 
 // refreshAt returns the repositories that are auto targets at the time at.
@@ -165,7 +165,7 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		if got := refreshAt(t, cfg, inst, approved, start); !slices.Equal(got, pub) {
 			t.Fatalf("auto targets %v, want %v", got, pub)
 		}
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		for _, after := range []time.Duration{10 * time.Minute, approvalGrace} {
 			if got := refreshAt(t, cfg, inst, approved, start.Add(after)); !slices.Equal(got, pub) {
 				t.Fatalf("%v after the last good reading: auto targets %v, want the target kept", after, got)
@@ -190,7 +190,7 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		inst.set("o/pub", github.ApprovalAllExternalContributors, nil)
 		refreshAt(t, cfg, inst, approved, start)
 		refreshAt(t, cfg, inst, approved, start.Add(50*time.Minute))
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(50*time.Minute+approvalGrace)); !slices.Equal(got, pub) {
 			t.Fatalf("auto targets %v, want the target kept for the grace after the second reading", got)
 		}
@@ -201,12 +201,12 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		approved := unread()
 		inst.set("o/pub", github.ApprovalAllExternalContributors, nil)
 		refreshAt(t, cfg, inst, approved, start)
-		inst.set("o/pub", "", notFound)
+		inst.set("o/pub", "", errNotFound)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(time.Minute)); len(got) != 0 {
 			t.Fatalf("auto targets %v, want none after a 404 for the policy", got)
 		}
 		// The reading from before the 404 is forgotten with it.
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(2*time.Minute)); len(got) != 0 {
 			t.Fatalf("auto targets %v, want none: the policy was not read since the 404", got)
 		}
@@ -221,7 +221,7 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		inst.mu.Lock()
 		inst.repos = []github.Repository{{FullName: "o/pub"}}
 		inst.mu.Unlock()
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(time.Minute)); len(got) != 0 {
 			t.Fatalf("auto targets %v, want none: the repository is public now and its policy was never read", got)
 		}
@@ -240,7 +240,7 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		inst.mu.Lock()
 		inst.repos = []github.Repository{{FullName: "o/pub"}}
 		inst.mu.Unlock()
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(2*time.Minute)); len(got) != 0 {
 			t.Fatalf("auto targets %v, want none: the reading is from before the repository was private", got)
 		}
@@ -260,7 +260,7 @@ func TestAutoTargetsPolicyUnreadable(t *testing.T) {
 		inst.mu.Lock()
 		inst.listErr = nil
 		inst.mu.Unlock()
-		inst.set("o/pub", "", unavailable)
+		inst.set("o/pub", "", errUnavailable)
 		if got := refreshAt(t, cfg, inst, approved, start.Add(20*time.Minute)); !slices.Equal(got, pub) {
 			t.Fatalf("auto targets %v, want the target kept on the reading from before the failed listing", got)
 		}
@@ -274,7 +274,7 @@ func TestAutoTargetsPolicyUnreadableLogs(t *testing.T) {
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	inst.set("o/pub", github.ApprovalAllExternalContributors, nil)
 	refreshAt(t, cfg, inst, approved, start)
-	inst.set("o/pub", "", unavailable)
+	inst.set("o/pub", "", errUnavailable)
 	approved.now = func() time.Time { return start.Add(10 * time.Minute) }
 	log, buf := jsonLog()
 	if _, err := autoTargets(context.Background(), cfg, inst, approved, log); err != nil {
@@ -325,7 +325,7 @@ func TestWarnLooseTargets(t *testing.T) {
 			{FullName: "o/other"}, // not a target of the configuration: not checked here
 		},
 		policies:  map[string]string{"o/public-ok": github.ApprovalAllExternalContributors, "o/public-loose": "first_time_contributors"},
-		policyErr: map[string]error{"o/public-unread": unavailable},
+		policyErr: map[string]error{"o/public-unread": errUnavailable},
 	}
 	log, buf := jsonLog()
 	warnLooseTargets(context.Background(), cfg, inst, log)
