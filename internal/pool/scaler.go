@@ -597,8 +597,12 @@ func (s *Scaler) owns(r state.Runner) bool {
 	return strings.EqualFold(r.Repository, s.target.Repository) && r.ScaleSet == s.target.ScaleSet
 }
 
+// tracks reports whether the scaler has the runner name. It does not wait for a scaler that is held up (it holds its lock
+// while the Runner VM and GitHub answer, for minutes at worst), and then says yes: its records are looked at next time.
 func (s *Scaler) tracks(name string) bool {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return true
+	}
 	defer s.mu.Unlock()
 	if _, ok := s.runners[name]; ok {
 		return true

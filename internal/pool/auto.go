@@ -42,7 +42,7 @@ func newApprovals(refresh time.Duration) *approvals {
 // target only while its approval policy is the one pumi requires. If the policy cannot be read for now, the repository
 // stays a target for as long as approved allows, and does not become one otherwise; an answer that trying again does
 // not change (github.Permanent) is taken as a policy that is not the required one. An error listing the repositories is
-// returned as it is, and approved is left as it was; the caller keeps the targets it has.
+// returned as it is, and approved is left as it was; keepUnlisted then says which targets the caller keeps.
 func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, approved *approvals, log *slog.Logger) ([]config.Target, error) {
 	a := cfg.AutoTargets
 	repos, err := inst.Repositories(ctx)
@@ -87,40 +87,77 @@ func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, app
 		}
 		if !r.Private {
 			key := targetKey(t)
-			policy, err := inst.ForkPRContributorApproval(ctx, r.FullName)
-			switch {
-			case err == nil && policy == github.ApprovalAllExternalContributors:
-				read[key] = approved.now()
-			case err == nil:
-				log.Warn("auto target skipped: a public repository must require approval of workflows from all outside contributors",
-					"approval_policy", policy, "want", github.ApprovalAllExternalContributors)
-				continue
-			case ctx.Err() != nil:
+			at, ok := approved.check(ctx, inst, r.FullName, key, log)
+			if ctx.Err() != nil {
 				return nil, ctx.Err()
-			case github.Permanent(err):
-				log.Warn("auto target skipped: the approval policy for pull requests from forks cannot be read, and trying again does not change the answer", "error", err)
-				continue
-			default:
-				at, ok := approved.read[key]
-				if !ok {
-					log.Warn("auto target skipped: cannot read the approval policy for pull requests from forks", "error", err)
-					continue
-				}
-				if age := approved.now().Sub(at); age > approved.grace {
-					log.Warn("auto target skipped: the approval policy for pull requests from forks could not be read for too long",
-						"error", err, "last_read", at.UTC().Format(time.RFC3339), "grace_s", int(approved.grace/time.Second))
-					continue
-				}
-				read[key] = at
-				log.Warn("cannot read the approval policy for pull requests from forks; keeping the target on the policy read before",
-					"error", err, "last_read", at.UTC().Format(time.RFC3339), "kept_until", at.Add(approved.grace).UTC().Format(time.RFC3339))
 			}
+			if !ok {
+				continue
+			}
+			read[key] = at
 		}
 		ids[t.ID()] = targetKey(t)
 		out = append(out, t)
 	}
 	approved.read = read
 	return out, nil
+}
+
+// check reads the approval policy of a public repository. It returns whether the repository may be a target, and when its
+// policy was last read as the required one: now, or earlier while the policy cannot be read and the grace lasts.
+func (a *approvals) check(ctx context.Context, inst Installation, repository, key string, log *slog.Logger) (time.Time, bool) {
+	policy, err := inst.ForkPRContributorApproval(ctx, repository)
+	switch {
+	case err == nil && policy == github.ApprovalAllExternalContributors:
+		return a.now(), true
+	case err == nil:
+		log.Warn("auto target skipped: a public repository must require approval of workflows from all outside contributors",
+			"approval_policy", policy, "want", github.ApprovalAllExternalContributors)
+		return time.Time{}, false
+	case ctx.Err() != nil:
+		return time.Time{}, false
+	case github.Permanent(err):
+		log.Warn("auto target skipped: the approval policy for pull requests from forks cannot be read, and trying again does not change the answer", "error", err)
+		return time.Time{}, false
+	}
+	at, ok := a.read[key]
+	if !ok {
+		log.Warn("auto target skipped: cannot read the approval policy for pull requests from forks", "error", err)
+		return time.Time{}, false
+	}
+	if age := a.now().Sub(at); age > a.grace {
+		log.Warn("auto target skipped: the approval policy for pull requests from forks could not be read for too long",
+			"error", err, "last_read", at.UTC().Format(time.RFC3339), "grace_s", int(a.grace/time.Second))
+		return time.Time{}, false
+	}
+	log.Warn("cannot read the approval policy for pull requests from forks; keeping the target on the policy read before",
+		"error", err, "last_read", at.UTC().Format(time.RFC3339), "kept_until", at.Add(a.grace).UTC().Format(time.RFC3339))
+	return at, true
+}
+
+// keepUnlisted returns the targets of auto (those of the last refresh) that stay targets while the installation's
+// repositories cannot be listed. The approval policies of the public ones are checked as at any refresh, so that a
+// listing that keeps failing does not keep a target whose policy was loosened. The private ones stay: whether one was made
+// public meanwhile is not known without the listing. When ctx is done, it returns auto as it is.
+func keepUnlisted(ctx context.Context, auto []config.Target, inst Installation, approved *approvals, log *slog.Logger) []config.Target {
+	read := map[string]time.Time{}
+	var out []config.Target
+	for _, t := range auto {
+		key := targetKey(t)
+		if _, public := approved.read[key]; public {
+			at, ok := approved.check(ctx, inst, t.Repository, key, log.With("repository", t.Repository, "scale_set", t.ScaleSet))
+			if ctx.Err() != nil {
+				return auto
+			}
+			if !ok {
+				continue
+			}
+			read[key] = at
+		}
+		out = append(out, t)
+	}
+	approved.read = read
+	return out
 }
 
 // targetKey is the pair of repository (compared without regard to case) and scale set that tells targets apart.

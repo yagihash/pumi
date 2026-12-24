@@ -28,6 +28,8 @@ type fakeHooks struct {
 	retired  []string
 	// onPrepare, if set, runs at the start of each prepare; an error it returns fails the prepare.
 	onPrepare func(ctx context.Context, t config.Target) error
+	// reconcile makes serve reconcile, as the real one does.
+	reconcile bool
 	// gone holds, by repository, a channel that is closed when the scale set of the target served is gone on GitHub.
 	gone map[string]chan struct{}
 }
@@ -69,20 +71,32 @@ func (f *fakeHooks) prepare(ctx context.Context, t config.Target) (*targetRun, e
 	return &targetRun{t: t, scaler: s, log: discardLog()}, nil
 }
 
-func (f *fakeHooks) serve(ctx context.Context, r *targetRun) bool {
+func (f *fakeHooks) serve(ctx context.Context, r *targetRun, lost func()) {
 	f.mu.Lock()
 	gone := f.gone[r.t.Repository]
 	f.mu.Unlock()
-	anew := false
-	select {
-	case <-ctx.Done():
-	case <-gone:
-		anew = true
-	}
+	serveWith(ctx, lost, func(ctx context.Context) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-gone:
+			return true
+		}
+	}, func(ctx context.Context) {
+		// The container list is looked at often here, so that a runner that is gone is noticed during the test.
+		for ctx.Err() == nil {
+			if f.reconcile {
+				r.scaler.Reconcile(ctx)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	})
 	f.mu.Lock()
 	f.serving[r.t.Repository] = false
 	f.mu.Unlock()
-	return anew
 }
 
 func (f *fakeHooks) retire(_ context.Context, r *targetRun) {

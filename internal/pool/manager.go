@@ -201,7 +201,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	wg.Go(func() { m.retryLeftoversLoop(loopCtx) })
 	wg.Go(func() { m.watchTargetPolicies(loopCtx, app) })
 	if inst != nil {
-		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst, approved) })
+		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst, approved, auto) })
 	}
 	wg.Wait()
 
@@ -346,19 +346,22 @@ func (m *Manager) prepare(ctx context.Context, t config.Target) (*targetRun, err
 }
 
 // serve implements targetHooks.
-func (m *Manager) serve(ctx context.Context, r *targetRun) bool {
-	// The reconciling ends with the listening: a target whose scale set is gone is stopped as a whole.
-	sctx, stop := context.WithCancel(ctx)
-	defer stop()
-	var gone bool
+func (m *Manager) serve(ctx context.Context, r *targetRun, lost func()) {
+	serveWith(ctx, lost,
+		func(ctx context.Context) bool { return m.listen(ctx, r) },
+		func(ctx context.Context) { m.reconcileLoop(ctx, r) })
+}
+
+// serveWith runs listen and reconcile until ctx is done, and calls lost when listen says that the scale set is gone.
+func serveWith(ctx context.Context, lost func(), listen func(context.Context) bool, reconcile func(context.Context)) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		defer stop()
-		gone = m.listen(sctx, r)
+		if listen(ctx) {
+			lost()
+		}
 	})
-	wg.Go(func() { m.reconcileLoop(sctx, r) })
+	wg.Go(func() { reconcile(ctx) })
 	wg.Wait()
-	return gone
 }
 
 // retire implements targetHooks: it deletes the scale set of an auto target that is no longer wanted, if the App can
@@ -383,8 +386,8 @@ func (m *Manager) applyTargets(ctx, stop context.Context, auto []config.Target) 
 }
 
 // refreshAutoTargets refreshes the auto targets until loopCtx is done. The targets it starts are served until ctx is
-// done. approved is the memory of the approval policies, which the listing on start began.
-func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation, approved *approvals) {
+// done. approved is the memory of the approval policies, and auto the auto targets, both of the listing on start.
+func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installation, approved *approvals, auto []config.Target) {
 	t := time.NewTicker(time.Duration(m.cfg.AutoTargets.RefreshMinutes) * time.Minute)
 	defer t.Stop()
 	log := m.log.With("phase", "auto_targets")
@@ -394,15 +397,22 @@ func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installa
 			return
 		case <-t.C:
 		}
-		auto, err := autoTargets(loopCtx, m.cfg, inst, approved, log)
-		if err != nil {
-			if loopCtx.Err() == nil {
-				log.Warn("list the auto targets; keeping the targets served", "error", err)
-			}
-			continue
+		auto = m.nextAutoTargets(loopCtx, inst, approved, auto, log)
+		if loopCtx.Err() != nil {
+			return
 		}
 		m.applyTargets(ctx, loopCtx, auto)
 	}
+}
+
+// nextAutoTargets returns the auto targets of a refresh, given those of the refresh before.
+func (m *Manager) nextAutoTargets(ctx context.Context, inst Installation, approved *approvals, before []config.Target, log *slog.Logger) []config.Target {
+	auto, err := autoTargets(ctx, m.cfg, inst, approved, log)
+	if err == nil || ctx.Err() != nil {
+		return auto
+	}
+	log.Warn("list the auto targets; keeping the targets of the last refresh, but for public ones whose approval policy does not allow it", "error", err)
+	return keepUnlisted(ctx, before, inst, approved, log)
 }
 
 // watchTargetPolicies warns, on start and every policyCheckInterval, about the targets of the configuration in public

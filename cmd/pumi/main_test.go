@@ -54,6 +54,9 @@ func TestRun(t *testing.T) {
 		{name: "delete: unknown flag", args: []string{"delete-scale-set", "-check"}, wantCode: 2, wantStderr: "flag provided but not defined"},
 		{name: "delete: reads the key after the guards", args: []string{"delete-scale-set", "-config", cfg, "-repository", "yagihash/rivus", "-scale-set", "tuna-test"}, wantCode: 1, wantStderr: "read the App's private key"},
 	}
+	if exitConfig != 78 {
+		t.Errorf("exitConfig = %d, want the 78 of RestartPreventExitStatus= in deploy/pumi.service", exitConfig)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

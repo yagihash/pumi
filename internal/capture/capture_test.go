@@ -37,6 +37,13 @@ func TestRunKillsACommandThatWritesTooMuch(t *testing.T) {
 	}
 }
 
+func TestRunReturnsNoPartOfAnOutputThatIsTooLong(t *testing.T) {
+	out, _, err := Run(exec.Command("sh", "-c", "echo first; sleep 0.3; head -c 5000 /dev/zero"), 1000, 1000)
+	if !errors.Is(err, ErrTooLong) || out != nil {
+		t.Fatalf("out=%d bytes err=%v, want ErrTooLong and no output", len(out), err)
+	}
+}
+
 func TestRunDropsTheRestOfTheStandardError(t *testing.T) {
 	out, errOut, err := Run(exec.Command("sh", "-c", "head -c 100000 /dev/zero | tr '\\0' e >&2; echo done"), 100, 1000)
 	if err != nil || string(out) != "done\n" || string(errOut) != strings.Repeat("e", 1000) {

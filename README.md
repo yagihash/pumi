@@ -121,7 +121,8 @@ start and every `refresh_minutes`, and serves the scale set `auto_targets.scale_
   policy was loosened. A repository whose policy pumi has not read yet (a new one, a private one that was made public,
   any one right after pumi starts) is not a target until the policy can be read. An answer that trying again does not
   change (403, 404) removes the target at once.
-- If the listing fails, the targets served are kept until the next refresh.
+- If the listing fails, the auto targets of the last refresh are kept until the next one. The policies of the public ones
+  are still read, and count as above. That a private repository was made public is noticed only once the listing works.
 
 The App needs no permission other than the ones above; pumi asks for a token limited to Administration: read and Metadata:
 read for the listing and the policies. `min_idle` of `auto_targets` applies to every auto target; the configuration
