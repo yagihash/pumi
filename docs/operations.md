@@ -189,7 +189,9 @@ from the App): renew it too.
 
 The App (Administration: read and write, Metadata: read) must be installed on a repository for pumi to serve it:
 GitHub → Settings → Applications → Installed GitHub Apps → the App → Configure → Repository access. For a public repository, set its approval
-policy first: Settings → Actions → General → "Require approval for all external contributors".
+policy first: Settings → Actions → General → "Require approval for all external contributors". Without it, pumi does
+not serve the repository as an auto target, and warns about it on start and every hour if it is in `targets`
+(`journalctl -u pumi -o cat | grep 'approval'`).
 
 ### With `auto_targets`
 
@@ -454,4 +456,5 @@ When pumi works again (`listening for jobs` for each target), set the variable b
 | The runner image in use | `sudo incus exec pumi-runner -- podman images --digests` and `runner.image` of the configuration; with `runner.verify`, the last `runner image verified` record of the journal (`runner_image`) |
 | The VM rebuild | `systemctl list-timers pumi-vm-rebuild.timer`, `journalctl -u pumi-vm-rebuild` |
 | GitHub's view | the repository's Settings → Actions → Runners: the scale sets and their runners, and the jobs waiting for them |
+| Public repositories that let fork pull requests run without approval | `journalctl -u pumi -o cat --since -70min \| grep '"level":"WARN"' \| grep approval` (skipped as auto targets; only warned about in `targets`) |
 | How long jobs waited | `scripts/job-times.sh -R owner/name -l pumi-small -l ubuntu-latest -s 2026-12-01` |

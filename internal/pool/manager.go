@@ -204,6 +204,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	wg.Go(func() { m.refreshImage(loopCtx) })
 	wg.Go(func() { m.statsLoop(loopCtx) })
 	wg.Go(func() { m.retryLeftoversLoop(loopCtx) })
+	wg.Go(func() { m.watchTargetPolicies(loopCtx, app) })
 	if inst != nil {
 		wg.Go(func() { m.refreshAutoTargets(ctx, loopCtx, inst, approved) })
 	}
@@ -341,6 +342,25 @@ func (m *Manager) refreshAutoTargets(ctx, loopCtx context.Context, inst Installa
 			continue
 		}
 		m.applyTargets(ctx, loopCtx, auto)
+	}
+}
+
+// watchTargetPolicies warns, on start and every policyCheckInterval, about the targets of the configuration in public
+// repositories that let workflows from pull requests of forks run without approval.
+func (m *Manager) watchTargetPolicies(ctx context.Context, inst Installation) {
+	if len(m.cfg.Targets) == 0 {
+		return
+	}
+	log := m.log.With("phase", "targets")
+	t := time.NewTicker(policyCheckInterval)
+	defer t.Stop()
+	for {
+		warnLooseTargets(ctx, m.cfg, inst, log)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }
 

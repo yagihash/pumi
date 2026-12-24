@@ -125,3 +125,56 @@ func autoTargets(ctx context.Context, cfg *config.Config, inst Installation, app
 
 // targetKey is the pair of repository (compared without regard to case) and scale set that tells targets apart.
 func targetKey(t config.Target) string { return strings.ToLower(t.Repository) + "/" + t.ScaleSet }
+
+// policyCheckInterval is how often pumi reads again the approval policies of the public repositories of `targets`.
+const policyCheckInterval = time.Hour
+
+// warnLooseTargets logs a warning for each repository of the targets of the configuration that is public and does not
+// require approval for workflows from all outside contributors. A pull request from a fork can change the workflow,
+// runs-on included, so without that approval its code runs on pumi's runners. pumi serves such a target all the same:
+// `targets` name the repositories one by one, as the operator's choice, where auto_targets take whatever the
+// installation has; the warning is there so that the choice is not made unknowingly.
+func warnLooseTargets(ctx context.Context, cfg *config.Config, inst Installation, log *slog.Logger) {
+	if len(cfg.Targets) == 0 {
+		return
+	}
+	repos, err := inst.Repositories(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("cannot list the installation's repositories; the approval policies of the targets were not checked", "error", err)
+		}
+		return
+	}
+	listed := make(map[string]github.Repository, len(repos))
+	for _, r := range repos {
+		listed[strings.ToLower(r.FullName)] = r
+	}
+	checked := map[string]bool{}
+	for _, t := range cfg.Targets {
+		name := strings.ToLower(t.Repository)
+		if checked[name] {
+			continue
+		}
+		checked[name] = true
+		log := log.With("repository", t.Repository)
+		r, ok := listed[name]
+		switch {
+		case !ok:
+			log.Warn("the App's installation does not list the repository of a target; its approval policy was not checked")
+			continue
+		case r.Private:
+			continue
+		}
+		policy, err := inst.ForkPRContributorApproval(ctx, r.FullName)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			log.Warn("cannot read the approval policy for pull requests from forks of a target in a public repository", "error", err)
+		case policy != github.ApprovalAllExternalContributors:
+			log.Warn("a target is in a public repository that does not require approval for workflows from all outside contributors: "+
+				"a pull request from a fork can run on its runners without approval",
+				"approval_policy", policy, "want", github.ApprovalAllExternalContributors)
+		}
+	}
+}

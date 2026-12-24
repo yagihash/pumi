@@ -69,6 +69,12 @@ each `scale_set` must be different. pumi tells targets apart by an ID, the first
 `sha256(lower(repository) + "/" + scale_set)`: runners and containers are named `<scale_set>-<ID>-<random>`, and the
 containers carry the labels `pumi.target=<ID>`, `pumi.scale_set` and `pumi.repository`.
 
+pumi serves the `targets` whatever their repositories are. For the **public** ones it reads the approval policy for
+workflows from pull requests of forks, on start and every hour, and logs a warning (`a target is in a public repository
+that does not require approval for workflows from all outside contributors ...`) unless it is
+`all_external_contributors`: a pull request from a fork can change the workflow, `runs-on` included, so without that
+approval its code runs on pumi's runners. `auto_targets` do not serve such a repository at all (see below).
+
 ### Auto targets
 
 With `auto_targets.enabled`, pumi lists the repositories the App is installed on (`GET /installation/repositories`) on

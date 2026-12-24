@@ -306,3 +306,55 @@ func TestAutoTargetsListError(t *testing.T) {
 		t.Fatal("no error")
 	}
 }
+
+func TestWarnLooseTargets(t *testing.T) {
+	cfg := &config.Config{Targets: []config.Target{
+		{Repository: "o/private", ScaleSet: "a", MaxRunners: 1},
+		{Repository: "o/public-ok", ScaleSet: "a", MaxRunners: 1},
+		{Repository: "O/Public-Loose", ScaleSet: "a", MaxRunners: 1},
+		{Repository: "o/public-loose", ScaleSet: "b", MaxRunners: 1}, // the same repository: checked once
+		{Repository: "o/public-unread", ScaleSet: "a", MaxRunners: 1},
+		{Repository: "o/not-installed", ScaleSet: "a", MaxRunners: 1},
+	}}
+	inst := &fakeInstallation{
+		repos: []github.Repository{
+			{FullName: "o/private", Private: true},
+			{FullName: "o/public-ok"},
+			{FullName: "o/public-loose"},
+			{FullName: "o/public-unread"},
+			{FullName: "o/other"}, // not a target of the configuration: not checked here
+		},
+		policies:  map[string]string{"o/public-ok": github.ApprovalAllExternalContributors, "o/public-loose": "first_time_contributors"},
+		policyErr: map[string]error{"o/public-unread": unavailable},
+	}
+	log, buf := jsonLog()
+	warnLooseTargets(context.Background(), cfg, inst, log)
+
+	slices.Sort(inst.asked)
+	if want := []string{"o/public-loose", "o/public-ok", "o/public-unread"}; !slices.Equal(inst.asked, want) {
+		t.Fatalf("asked the policy of %v, want each public repository of the targets once: %v", inst.asked, want)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("%d records, want one for each of the three repositories to warn about:\n%s", len(lines), buf.String())
+	}
+	for _, want := range []string{
+		`"level":"WARN","msg":"a target is in a public repository that does not require approval for workflows from all outside contributors: a pull request from a fork can run on its runners without approval","repository":"O/Public-Loose","approval_policy":"first_time_contributors","want":"all_external_contributors"`,
+		`"level":"WARN","msg":"cannot read the approval policy for pull requests from forks of a target in a public repository","repository":"o/public-unread"`,
+		`"level":"WARN","msg":"the App's installation does not list the repository of a target; its approval policy was not checked","repository":"o/not-installed"`,
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("log lacks %s:\n%s", want, buf.String())
+		}
+	}
+}
+
+func TestWarnLooseTargetsWhenTheListingFails(t *testing.T) {
+	cfg := &config.Config{Targets: []config.Target{{Repository: "o/public", ScaleSet: "a", MaxRunners: 1}}}
+	inst := &fakeInstallation{listErr: errors.New("boom")}
+	log, buf := jsonLog()
+	warnLooseTargets(context.Background(), cfg, inst, log)
+	if !strings.Contains(buf.String(), `"msg":"cannot list the installation's repositories; the approval policies of the targets were not checked"`) || len(inst.asked) != 0 {
+		t.Fatalf("asked=%v log:\n%s", inst.asked, buf.String())
+	}
+}
