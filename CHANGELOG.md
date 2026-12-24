@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.5.1](https://github.com/yagihash/pumi/compare/v0.5.0...v0.5.1) - 2026-12-24
+
+### Bug Fixes
+- Fix the findings of a full review, and add a firewall for the host by @yagihash in https://github.com/yagihash/pumi/pull/32
+
 ## [v0.5.0](https://github.com/yagihash/pumi/compare/v0.4.0...v0.5.0) - 2026-12-20
 
 ### Features
