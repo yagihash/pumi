@@ -126,11 +126,15 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 		return err
 	}
 	// Right after the host starts, the Runner VM and the name lookups may not be ready yet: wait for them, so that pumi
-	// does not exit and get restarted by systemd.
-	if err := waitReady(ctx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{
+	// does not exit and get restarted by systemd. Told to stop meanwhile, pumi has started nothing and stops.
+	if err := waitReady(loopCtx, m.log.With("phase", "start"), m.readyWait(), []readyCheck{
 		vmReadyCheck(m.cfg.Incus.Instance, m.rt.Ready),
 		gitHubReadyCheck(app.Ready),
 	}); err != nil {
+		if loopCtx.Err() != nil {
+			m.log.Info("stopped while waiting for the Runner VM and GitHub")
+			return nil
+		}
 		return fmt.Errorf("wait for the start: %w", err)
 	}
 
@@ -150,7 +154,7 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	if m.cfg.AutoTargets.Enabled {
 		inst = app
 		auto, err = autoTargets(loopCtx, m.cfg, inst, func(string) bool { return false }, m.log.With("phase", "auto_targets"))
-		if err != nil {
+		if err != nil && loopCtx.Err() == nil {
 			m.log.Error("list the auto targets; serving the targets of the configuration only until the next refresh", "error", err)
 		}
 		for _, t := range auto {
