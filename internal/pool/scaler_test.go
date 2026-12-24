@@ -377,6 +377,72 @@ func TestReconcileForgetsVanishedAndRemovesStray(t *testing.T) {
 	}
 }
 
+// heldList is a runtime whose first List returns only when release is closed; listed is closed once it has read the
+// containers.
+type heldList struct {
+	*fakeRuntime
+	once            sync.Once
+	listed, release chan struct{}
+}
+
+func (f *heldList) List(ctx context.Context, target string) ([]string, error) {
+	names, err := f.fakeRuntime.List(ctx, target)
+	f.once.Do(func() {
+		close(f.listed)
+		<-f.release
+	})
+	return names, err
+}
+
+// A list taken before a runner started does not hold its container. However long Reconcile waited between taking the
+// list and reading it, it must not take that runner for one whose container is gone.
+func TestReconcileKeepsRunnerStartedAfterTheList(t *testing.T) {
+	capacity := NewCapacity(3)
+	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 1, MaxRunners: 1}, capacity)
+	var clock sync.Mutex
+	now := time.Now()
+	s.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+		return now
+	}
+	held := &heldList{fakeRuntime: rt, listed: make(chan struct{}), release: make(chan struct{})}
+	s.rt = held
+	ctx := context.Background()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Reconcile(ctx)
+	}()
+	<-held.listed
+	// The list holds no container. A message of the listener now starts the runner.
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	name := onlyRunner(t, rt)
+	// Reconcile reads the list only after more than vanishGrace, as when it waits for the lock.
+	clock.Lock()
+	now = now.Add(vanishGrace + time.Second)
+	clock.Unlock()
+	close(held.release)
+	<-done
+
+	c.mu.Lock()
+	removed := slices.Clone(c.removed)
+	c.mu.Unlock()
+	st.mu.Lock()
+	_, recorded := st.recs[name]
+	st.mu.Unlock()
+	if !rt.has(name) || len(removed) != 0 || !recorded {
+		t.Fatalf("reconcile removed a runner that started after the list was taken: container=%v registrations removed=%v recorded=%v",
+			rt.has(name), removed, recorded)
+	}
+	if idle, _ := s.Counts(); idle != 1 || capacity.Used() != 1 {
+		t.Fatalf("idle=%d used=%d, want the one runner kept", idle, capacity.Used())
+	}
+}
+
 func TestShutdownRemovesEverything(t *testing.T) {
 	capacity := NewCapacity(3)
 	s, c, rt, st := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MinIdle: 2, MaxRunners: 2}, capacity)

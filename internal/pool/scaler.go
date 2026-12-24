@@ -483,6 +483,9 @@ func (s *Scaler) retireLocked(ctx context.Context, name string, removeReg bool) 
 }
 
 func (s *Scaler) Reconcile(ctx context.Context) {
+	// The list is judged by when it was taken, not by when it is read below: the lock is held while runners start, which
+	// can take longer than vanishGrace, and a runner started meanwhile is not in a list taken before.
+	listed := s.now()
 	names, err := s.rt.List(ctx, s.target.ID())
 	if err != nil {
 		s.log.Warn("list containers", "error", err)
@@ -491,17 +494,17 @@ func (s *Scaler) Reconcile(ctx context.Context) {
 		for _, n := range names {
 			present[n] = true
 		}
-		cctx, cancel := cleanupContext(ctx)
 		s.mu.Lock()
-		now := s.now()
+		// Made once the lock is held, so that the wait for it takes nothing from the time of the removals.
+		cctx, cancel := cleanupContext(ctx)
 		for name, r := range s.runners {
-			if !present[name] && now.Sub(r.started) > vanishGrace {
+			if !present[name] && listed.Sub(r.started) > vanishGrace {
 				s.log.Info("runner container is gone", "runner", name, "busy", r.busy)
 				s.retireLocked(cctx, name, true)
 			}
 		}
 		for name, at := range s.gone {
-			if now.Sub(at) > goneMemory {
+			if listed.Sub(at) > goneMemory {
 				delete(s.gone, name)
 			}
 		}
