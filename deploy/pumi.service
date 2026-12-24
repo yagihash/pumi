@@ -22,6 +22,9 @@ StateDirectory=pumi
 StateDirectoryMode=0700
 Environment=INCUS_CONF=%S/pumi/incus-cli
 UMask=0077
+# pumi and the commands it runs (incus exec, gh) take some tens of megabytes each. This bounds them should one of them
+# take in more than it ought to from the Runner VM or a registry, so that it cannot fill the memory of the host.
+MemoryMax=2G
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yagihash/pumi/internal/capture"
 )
 
 const (
@@ -34,20 +36,25 @@ func New(incusCmd, instance string) *Runtime {
 	return &Runtime{incus: incusCmd, instance: instance, run: runCommand}
 }
 
+// What pumi keeps of the output of a command in the Runner VM. The longest it reads is the list of the runners'
+// containers, of some 60 bytes each; a VM that sends more than this is not one to believe.
+const (
+	maxStdout = 1 << 20
+	maxStderr = 64 << 10
+)
+
 func runCommand(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = stdin
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := capture.Run(cmd, maxStdout, maxStderr)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
 		if len(msg) > 2000 {
 			msg = msg[:2000] + "..."
 		}
-		return stdout.Bytes(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(redact(args), " "), err, msg)
+		return stdout, fmt.Errorf("%s %s: %w: %s", name, strings.Join(redact(args), " "), err, msg)
 	}
-	return stdout.Bytes(), nil
+	return stdout, nil
 }
 
 func redact(args []string) []string {
