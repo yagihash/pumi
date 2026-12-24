@@ -183,21 +183,13 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 		return err
 	}
 
-	// Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
-	for _, t := range m.cfg.Targets {
-		if loopCtx.Err() != nil {
-			break
-		}
-		if err := m.targets.add(ctx, t); err != nil {
-			m.stopTargets(ctx)
-			return fmt.Errorf("scale set %s of %s: %w", t.ScaleSet, t.Repository, err)
-		}
-	}
+	m.startTargets(ctx, loopCtx)
 	if m.cfg.AutoTargets.Enabled {
 		m.applyTargets(ctx, loopCtx, auto)
 	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() { m.retryTargets(ctx, loopCtx, minBackoff, maxBackoff) })
 	if m.cfg.AutoTargets.Enabled {
 		wg.Go(func() { m.removeExcluded(loopCtx) })
 	}
@@ -219,8 +211,52 @@ func (m *Manager) Run(ctx context.Context, drain <-chan struct{}) error {
 	return nil
 }
 
-func (m *Manager) stopTargets(ctx context.Context) {
-	m.stopTargetsWithin(ctx, shutdownTimeout)
+// startTargets starts the targets of the configuration. One that cannot be started (its repository left the
+// installation, GitHub refuses it for now) is logged and left to retryTargets: the others are served all the same.
+// Told to stop while starting, pumi starts no more targets; it drains the ones started (they may have taken jobs).
+func (m *Manager) startTargets(ctx, loopCtx context.Context) {
+	for _, t := range m.cfg.Targets {
+		if loopCtx.Err() != nil {
+			return
+		}
+		if err := m.targets.add(ctx, loopCtx, t); err != nil && loopCtx.Err() == nil {
+			m.log.Error("start target; trying again shortly", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err)
+		}
+	}
+}
+
+// retryTargets starts the targets of the configuration that are not served, again and again until all are or loopCtx is
+// done. The wait between the tries starts at first and doubles up to most, so that a target that cannot be served for
+// long costs a few requests every few minutes.
+func (m *Manager) retryTargets(ctx, loopCtx context.Context, first, most time.Duration) {
+	backoff := first
+	for {
+		var left []config.Target
+		for _, t := range m.cfg.Targets {
+			if !m.targets.has(targetKey(t)) {
+				left = append(left, t)
+			}
+		}
+		if len(left) == 0 {
+			return
+		}
+		wait := backoff + rand.N(backoff/2+1)
+		select {
+		case <-loopCtx.Done():
+			return
+		case <-time.After(wait):
+		}
+		backoff = min(backoff*2, most)
+		for _, t := range left {
+			if loopCtx.Err() != nil {
+				return
+			}
+			if err := m.targets.add(ctx, loopCtx, t); err != nil && loopCtx.Err() == nil {
+				m.log.Error("start target; trying again", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err,
+					"in", backoff.Round(time.Second))
+			}
+		}
+	}
 }
 
 func (m *Manager) stopTargetsWithin(ctx context.Context, timeout time.Duration) {

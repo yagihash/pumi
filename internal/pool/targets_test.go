@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yagihash/pumi/internal/config"
 	"github.com/yagihash/pumi/internal/github"
@@ -24,6 +26,8 @@ type fakeHooks struct {
 	serving  map[string]bool
 	prepared []string
 	retired  []string
+	// onPrepare, if set, runs at the start of each prepare; an error it returns fails the prepare.
+	onPrepare func(ctx context.Context, t config.Target) error
 }
 
 func newFakeHooks(t *testing.T) *fakeHooks {
@@ -34,6 +38,14 @@ func newFakeHooks(t *testing.T) *fakeHooks {
 }
 
 func (f *fakeHooks) prepare(ctx context.Context, t config.Target) (*targetRun, error) {
+	f.mu.Lock()
+	onPrepare := f.onPrepare
+	f.mu.Unlock()
+	if onPrepare != nil {
+		if err := onPrepare(ctx, t); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	if f.failing[t.Repository] {
 		f.mu.Unlock()
@@ -211,5 +223,157 @@ func TestTargetSetApplyStopsWhenDraining(t *testing.T) {
 	defer h.mu.Unlock()
 	if !h.serving["o/a"] {
 		t.Fatal("o/a stopped being served")
+	}
+}
+
+// A target of the configuration that cannot be started does not keep the others from being served, and is started
+// once it can be.
+func TestFailedTargetOfTheConfigurationIsTriedAgain(t *testing.T) {
+	h := newFakeHooks(t)
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+	b := config.Target{Repository: "o/b", ScaleSet: "pumi-small", MaxRunners: 1}
+	c := config.Target{Repository: "o/c", ScaleSet: "pumi-small", MaxRunners: 1}
+	log, buf := jsonLog()
+	m := &Manager{cfg: &config.Config{Targets: []config.Target{a, b, c}}, log: log}
+	m.targets = newTargetSet(h, log)
+	ctx := t.Context()
+	defer m.targets.stopAll(ctx)
+
+	h.failing["o/b"] = true
+	m.startTargets(ctx, ctx)
+	if got, want := sortedKeys(m.targets), []string{"o/a/pumi-small", "o/c/pumi-small"}; !slices.Equal(got, want) {
+		t.Fatalf("served %v, want %v: the targets beside the failed one", got, want)
+	}
+	if !strings.Contains(buf.String(), `"level":"ERROR","msg":"start target; trying again shortly","repository":"o/b"`) {
+		t.Fatalf("log lacks the failed start:\n%s", buf.String())
+	}
+
+	// While it keeps failing, the tries go on.
+	loopCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.retryTargets(ctx, loopCtx, time.Millisecond, 5*time.Millisecond)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(buf.String(), `"msg":"start target; trying again","repository":"o/b"`) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the failed target was not tried again:\n%s", buf.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("the tries ended while a target was not served")
+	default:
+	}
+
+	h.mu.Lock()
+	h.failing["o/b"] = false
+	h.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tries did not end once every target was served")
+	}
+	stop()
+	if got, want := sortedKeys(m.targets), []string{"o/a/pumi-small", "o/b/pumi-small", "o/c/pumi-small"}; !slices.Equal(got, want) {
+		t.Fatalf("served %v, want %v", got, want)
+	}
+	h.mu.Lock()
+	prepared := slices.Clone(h.prepared)
+	h.mu.Unlock()
+	if want := []string{"o/a", "o/c", "o/b"}; !slices.Equal(prepared, want) {
+		t.Fatalf("prepared %v, want %v: the served targets must not be prepared again", prepared, want)
+	}
+}
+
+func TestRetryTargetsEndsWhenDraining(t *testing.T) {
+	h := newFakeHooks(t)
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+	m := &Manager{cfg: &config.Config{Targets: []config.Target{a}}, log: discardLog()}
+	m.targets = newTargetSet(h, discardLog())
+	h.failing["o/a"] = true
+	loopCtx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.retryTargets(t.Context(), loopCtx, time.Hour, time.Hour)
+	}()
+	stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tries went on after pumi was told to stop")
+	}
+}
+
+// Two loops start targets. A target that both want at once is started by one of them only.
+func TestTargetSetStartsATargetOnce(t *testing.T) {
+	h := newFakeHooks(t)
+	s := newTargetSet(h, discardLog())
+	ctx := t.Context()
+	defer s.stopAll(ctx)
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h.onPrepare = func(context.Context, config.Target) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if err := s.add(ctx, ctx, a); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	<-entered
+	// The other one must be waiting for the first, not making the target ready beside it.
+	select {
+	case <-entered:
+		t.Fatal("the target was made ready twice at once")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	h.mu.Lock()
+	prepared := slices.Clone(h.prepared)
+	h.mu.Unlock()
+	if !slices.Equal(prepared, []string{"o/a"}) {
+		t.Fatalf("prepared %v, want the target once", prepared)
+	}
+}
+
+// Making a target ready ends when pumi is told to stop: a slow answer of GitHub must not hold up the drain.
+func TestTargetSetStopsMakingATargetReadyWhenDraining(t *testing.T) {
+	h := newFakeHooks(t)
+	s := newTargetSet(h, discardLog())
+	ctx := t.Context()
+	a := config.Target{Repository: "o/a", ScaleSet: "pumi-small", MaxRunners: 1}
+	entered := make(chan struct{})
+	h.onPrepare = func(ctx context.Context, _ config.Target) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	stop, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.add(ctx, stop, a) }()
+	<-entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("add = %v, want the cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("making the target ready went on after pumi was told to stop")
+	}
+	if len(s.keys()) != 0 {
+		t.Fatalf("served %v, want nothing", s.keys())
 	}
 }

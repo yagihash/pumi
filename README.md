@@ -134,6 +134,10 @@ directory), whatever naming an earlier version used. If it cannot remove the con
 again. While it runs, pumi retries every 10 minutes to remove the registrations it failed to remove (records older than 5
 minutes of runners it no longer tracks).
 
+A target that cannot be started (its repository left the App's installation, GitHub refuses it for now) does not stop
+the others. pumi logs `start target; trying again` at ERROR, serves the rest, and tries the target again: one of
+`targets` after 5 seconds and then twice as long each time, up to every 5 minutes; an auto target at the next refresh.
+
 ### Stopping
 
 On SIGTERM (`systemctl stop` or `restart`, the shutdown of the host), pumi drains before it stops:

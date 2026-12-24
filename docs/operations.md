@@ -219,6 +219,14 @@ journalctl -u pumi -o cat -n 50
 A target is `{"repository": "owner/name", "scale_set": "...", "min_idle": 0, "max_runners": 2}`; see the
 [README](../README.md#configuration). If `-check` fails, pumi is not restarted: fix the file, or put `config.json.prev` back.
 
+`-check` does not ask GitHub. Each target that started logs `scale set ready` and `listening for jobs`; one that could
+not be started (a mistyped repository, one the App is not installed on) logs `start target; trying again` at ERROR,
+while the others are served and pumi keeps running. Look for it after the restart:
+
+```sh
+journalctl -u pumi -o cat --since -5min | grep '"level":"ERROR"'
+```
+
 pumi does not delete the scale set of a target taken out of `targets`. After the restart, delete it with
 `pumi delete-scale-set`, which reads the key through systemd as the service does:
 

@@ -6,11 +6,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/actions/scaleset"
 
 	"github.com/yagihash/pumi/internal/config"
 )
+
+// prepareTimeout bounds the making of a target's scale set. The scaleset client tries a request again for much longer;
+// a target that is not ready by then is left for the next try, and the other targets do not wait for it.
+const prepareTimeout = 2 * time.Minute
 
 // targetRun is a target being served: its scale set, its scaler, and the goroutines that listen and reconcile.
 type targetRun struct {
@@ -39,6 +44,10 @@ type targetSet struct {
 	hooks targetHooks
 	log   *slog.Logger
 
+	// changing is held while a target is started or removed. Two loops start targets (the refresh of the auto targets,
+	// and the tries of those of the configuration that failed): one at a time, so that none is started twice.
+	changing sync.Mutex
+
 	mu   sync.Mutex
 	runs map[string]*targetRun // by targetKey
 }
@@ -47,13 +56,23 @@ func newTargetSet(h targetHooks, log *slog.Logger) *targetSet {
 	return &targetSet{hooks: h, log: log, runs: map[string]*targetRun{}}
 }
 
-// add starts serving t. ctx bounds the target's goroutines.
-func (s *targetSet) add(ctx context.Context, t config.Target) error {
+// add starts serving t, unless it is served already. The target is made ready until stop is done (pumi drains) or
+// prepareTimeout passed; once started, it is served until ctx is done.
+func (s *targetSet) add(ctx, stop context.Context, t config.Target) error {
+	s.changing.Lock()
+	defer s.changing.Unlock()
+	return s.start(ctx, stop, t)
+}
+
+// start is add for a caller that holds changing.
+func (s *targetSet) start(ctx, stop context.Context, t config.Target) error {
 	key := targetKey(t)
 	if s.has(key) {
 		return nil
 	}
-	r, err := s.hooks.prepare(ctx, t)
+	pctx, cancel := context.WithTimeout(stop, prepareTimeout)
+	r, err := s.hooks.prepare(pctx, t)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -73,7 +92,7 @@ func stopRun(ctx context.Context, r *targetRun) {
 	r.scaler.Shutdown(ctx)
 }
 
-// remove stops serving the target key, removes its runners, and retires it.
+// remove stops serving the target key, removes its runners, and retires it. The caller holds changing.
 func (s *targetSet) remove(ctx context.Context, key string) {
 	s.mu.Lock()
 	r, ok := s.runs[key]
@@ -96,6 +115,8 @@ func (s *targetSet) apply(ctx context.Context, want []config.Target) {
 // applyUntil is apply that stops between targets once stop is done (pumi drains). The targets it starts are served until
 // ctx is done.
 func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) {
+	s.changing.Lock()
+	defer s.changing.Unlock()
 	keep := make(map[string]bool, len(want))
 	for _, t := range want {
 		keep[targetKey(t)] = true
@@ -117,7 +138,7 @@ func (s *targetSet) applyUntil(ctx, stop context.Context, want []config.Target) 
 		if s.has(targetKey(t)) {
 			continue
 		}
-		if err := s.add(ctx, t); err != nil {
+		if err := s.start(ctx, stop, t); err != nil && stop.Err() == nil {
 			s.log.Error("start target; trying again at the next refresh", "repository", t.Repository, "scale_set", t.ScaleSet, "error", err)
 		}
 	}
