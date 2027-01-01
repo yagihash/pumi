@@ -278,6 +278,8 @@ pumi logs JSON lines to the journal (`journalctl -u pumi -o cat`). These tell ho
   `exit` tells how it ended: `exited` (the runner exited by itself within `exit_timeout_seconds`), `forced` (it did not, and
   pumi stopped the container; a WARN says so), or `stopped` (pumi was stopping). Until then the runner holds its slot of
   the shared `max_runners`, but not of its target's `max_runners`: the next job of the target does not wait for it.
+  `mem_peak_mib` is the most memory the runner's container used at one time, and `cpu_s` the CPU time it used, in seconds,
+  both read when the job completed. They are missing if pumi could not read them, as when the runner had exited already.
 - `stats`, every minute for each target: `busy` runners (running a job) and `idle` ones (waiting for a job), `exiting`
   (runners of completed jobs that pumi waits for to exit), `assigned` (the jobs GitHub has assigned to the scale set),
   `want` (`min_idle` + `assigned`, within the target's `max_runners`), and `over_target_max` (what the target's
@@ -299,6 +301,15 @@ scripts/job-times.sh -R yagihash/rivus -l tuna-gate -l ubuntu-latest -s 2026-12-
 
 A wait much longer than `startup_ms` with `cap_wait_ms` near zero is spent on GitHub's side; a long `cap_wait_ms` or a
 non-zero `over_target_max` says a cap is too low.
+
+To choose `runner.memory` and the shared `max_runners`, take the largest `mem_peak_mib` and `cpu_s` of each repository:
+
+```sh
+journalctl -u pumi -o cat --since -7d | jq -Rn '[inputs | fromjson? | select(.msg == "runner removed" and .mem_peak_mib)] | group_by(.repository)[] | {repository: .[0].repository, jobs: length, mem_peak_mib_max: (map(.mem_peak_mib) | max), cpu_s_max: (map(.cpu_s) | max)}'
+```
+
+`mem_peak_mib` counts the page cache of the files the job read and wrote too, which the kernel gives up when memory gets
+short: a peak near `runner.memory` does not by itself say that the job needs that much.
 
 ## The host's firewall
 
