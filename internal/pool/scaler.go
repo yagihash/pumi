@@ -624,6 +624,18 @@ func (s *Scaler) Counts() (idle, busy int) {
 	return idle, busy
 }
 
+// MarkBusy marks the runners among names as busy, as their job started messages do, which GitHub may send only when the
+// job completes. Names of other runners are ignored.
+func (s *Scaler) MarkBusy(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range names {
+		if r, ok := s.runners[n]; ok {
+			r.busy = true
+		}
+	}
+}
+
 // Stats is what a target looked like when TakeStats was called, and what the
 // shared cap did to it since the call before.
 type Stats struct {

@@ -73,6 +73,8 @@ const (
 	// podman rm --force gives each container 10 seconds to stop before it kills it.
 	removeTimeout = 3 * time.Minute
 	listTimeout   = time.Minute
+	// The stats wait for it, and are written every minute.
+	busyTimeout = 20 * time.Second
 	// A first pull of the runner image over a slow line.
 	pullTimeout = 30 * time.Minute
 	// true, image inspect, tag.
@@ -195,6 +197,51 @@ func (r *Runtime) List(ctx context.Context, target string) ([]string, error) {
 		}
 	}
 	return names, sc.Err()
+}
+
+// busyScript prints the cgroups that have a process named Runner.Worker, and then the ID and the name of each container of
+// pumi. It reads the processes from $1 (/proc) with the shell alone, and runs nothing inside the containers, whose files
+// and processes belong to the jobs. A process may end while it is looked at. A job can name any number of its processes Runner.Worker:
+// each cgroup is printed once, so that they cannot make the output too long.
+const busyScript = `seen=" "
+for d in "$1"/[0-9]*; do
+  c=
+  { IFS= read -r c <"$d/comm"; } 2>/dev/null
+  [ "$c" = Runner.Worker ] || continue
+  g=
+  { IFS= read -r g <"$d/cgroup"; } 2>/dev/null
+  case "$seen" in *" $g "*) continue ;; esac
+  seen="$seen$g "
+  printf '%s\n' "$g"
+done
+exec podman ps --no-trunc --filter label=` + LabelManaged + `=true --format "{{.ID}} {{.Names}}"`
+
+// containerCgroupRe finds the ID of the container in the cgroup of one of its processes, as the VM sees it, such as
+// 0::/machine.slice/libpod-<ID>.scope/container. (That of conmon, outside the container, is libpod-conmon-<ID>.)
+var containerCgroupRe = regexp.MustCompile(`/libpod-([0-9a-f]{64})\b`)
+
+// Busy returns the names of the containers whose runner is running a job. The runner (Runner.Listener) starts a
+// Runner.Worker process for a job and waits for it to end; there is none while it waits for a job.
+func (r *Runtime) Busy(ctx context.Context) ([]string, error) {
+	out, err := r.exec(ctx, busyTimeout, nil, "sh", "-c", busyScript, "pumi-busy", "/proc")
+	if err != nil {
+		return nil, err
+	}
+	return parseBusy(string(out)), nil
+}
+
+func parseBusy(out string) []string {
+	working := map[string]bool{}
+	var names []string
+	for l := range strings.Lines(out) {
+		l = strings.TrimSpace(l)
+		if m := containerCgroupRe.FindStringSubmatch(l); m != nil {
+			working[m[1]] = true
+		} else if id, name, ok := strings.Cut(l, " "); ok && working[id] {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (r *Runtime) RemoveAll(ctx context.Context) ([]string, error) {

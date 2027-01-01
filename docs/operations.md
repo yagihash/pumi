@@ -24,7 +24,7 @@ the jobs still running after that. `systemctl restart pumi` returns when the dra
 journalctl -u pumi -o cat --since -2min | grep '"msg":"stats total"' | tail -1
 ```
 
-`busy` is the number of runners with a job.
+`busy` is the number of runners with a job when the line was written, up to a minute ago.
 
 On start, pumi first waits until `incus exec` reaches the Runner VM and GitHub gives the App an installation token, as
 right after the host boots, while the VM and its agent are starting or the name lookups do not work yet. It logs
