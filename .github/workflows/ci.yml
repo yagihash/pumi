@@ -215,7 +215,7 @@ jobs:
       # instead (e.g. on pumi-small with a runner image other than ghcr.io/yagihash/pumi-runner).
       - run: shellcheck --version
 
-      - uses: yagihash/actions/check-actions-security@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
+      - uses: yagihash/actions/check-actions-security@a4bd571d6de0056994acc9650996325601b047a7 # v0.4.2
 
   ci-ok:
     if: always()
@@ -224,7 +224,7 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: yagihash/actions/ci-ok@7af1ae39acf668cef89d822e34d72fa184db3344 # v0.4.0
+      - uses: yagihash/actions/ci-ok@a4bd571d6de0056994acc9650996325601b047a7 # v0.4.2
         with:
           needs: ${{ toJSON(needs) }}
           filter-job: changes
