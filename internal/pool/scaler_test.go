@@ -82,7 +82,11 @@ type fakeRuntime struct {
 	moreDigests []string
 	pullErr     error
 	digestErr   error
-	tagged      [][2]string
+	// busy holds the names of the containers whose runner runs a job; busyErr makes Busy fail.
+	busy      []string
+	busyErr   error
+	busyCalls int
+	tagged    [][2]string
 	// wait, if set, decides how a runner exits. By default, it exits at once.
 	wait func(ctx context.Context, name string) (bool, error)
 }
@@ -165,6 +169,13 @@ func (f *fakeRuntime) List(_ context.Context, target string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeRuntime) Busy(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.busyCalls++
+	return f.busy, f.busyErr
 }
 
 func (f *fakeRuntime) RemoveAll(ctx context.Context) ([]string, error) {

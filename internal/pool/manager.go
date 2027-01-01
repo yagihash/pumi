@@ -43,6 +43,12 @@ type managerRuntime interface {
 	imageRuntime
 	RemoveAll(ctx context.Context) ([]string, error)
 	Ready(ctx context.Context) error
+	busyLister
+}
+
+// busyLister tells which runners are running a job, by the names of their containers.
+type busyLister interface {
+	Busy(ctx context.Context) ([]string, error)
 }
 
 type managerStore interface {
@@ -726,7 +732,7 @@ func (m *Manager) statsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		logStats(ctx, m.log, m.cap, m.targets.list())
+		logStats(ctx, m.log, m.cap, m.rt, m.targets.list())
 	}
 }
 
@@ -734,18 +740,32 @@ func (m *Manager) statsLoop(ctx context.Context) {
 // for all of them. The counts of the shared cap cover the time since the
 // records before. When ctx is done before every target gave its stats, it
 // writes nothing.
-func logStats(ctx context.Context, log *slog.Logger, capacity *Capacity, runs []*targetRun) {
-	// A scaler holds its lock while it starts a runner; take the stats of all
-	// targets at once so that a slow start delays only its own target.
+//
+// Before, it asks the Runner VM once, for all targets, which runners are
+// running a job. When that fails, the runners count as busy from their job
+// started messages only.
+func logStats(ctx context.Context, log *slog.Logger, capacity *Capacity, rt busyLister, runs []*targetRun) {
 	all := make([]Stats, len(runs))
-	var wg sync.WaitGroup
-	for i, r := range runs {
-		wg.Go(func() { all[i] = r.scaler.TakeStats() })
-	}
 	taken := make(chan struct{})
 	go func() {
+		defer close(taken)
+		var working []string
+		if capacity.Used() > 0 {
+			var err error
+			if working, err = rt.Busy(ctx); err != nil && ctx.Err() == nil {
+				log.Warn("look for the runners that are running a job; those without a job started message count as idle", "error", err)
+			}
+		}
+		// A scaler holds its lock while it starts a runner; take the stats of all
+		// targets at once so that a slow start delays only its own target.
+		var wg sync.WaitGroup
+		for i, r := range runs {
+			wg.Go(func() {
+				r.scaler.MarkBusy(working)
+				all[i] = r.scaler.TakeStats()
+			})
+		}
 		wg.Wait()
-		close(taken)
 	}()
 	select {
 	case <-taken:

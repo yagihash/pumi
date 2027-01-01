@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -120,7 +121,7 @@ func TestLogStats(t *testing.T) {
 	}
 	buf.Reset()
 
-	logStats(ctx, base, capacity, runs)
+	logStats(ctx, base, capacity, newFakeRuntime(), runs)
 
 	var targets []map[string]any
 	var total map[string]any
@@ -167,7 +168,7 @@ func TestLogStatsDoesNotHoldUpTheStop(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		logStats(ctx, log, NewCapacity(1), runs)
+		logStats(ctx, log, NewCapacity(1), newFakeRuntime(), runs)
 	}()
 	ended := false
 	select {
@@ -181,5 +182,92 @@ func TestLogStatsDoesNotHoldUpTheStop(t *testing.T) {
 	}
 	if buf.String() != "" {
 		t.Fatalf("stats were written without those of every target:\n%s", buf.String())
+	}
+}
+
+// statsRecords returns the records of log by their message, one of each.
+func statsRecords(t *testing.T, log []byte) map[string]map[string]any {
+	t.Helper()
+	recs := map[string]map[string]any{}
+	for line := range bytes.Lines(log) {
+		var rec map[string]any
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatal(err)
+		}
+		recs[rec["msg"].(string)] = rec
+	}
+	return recs
+}
+
+// A runner that runs a job counts as busy before GitHub says that the job started, and is then kept like any busy one.
+func TestLogStatsCountsRunnersWithAJobBeforeJobStarted(t *testing.T) {
+	capacity := NewCapacity(4)
+	s, c, rt, _ := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 4}, capacity)
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(2)); err != nil {
+		t.Fatal(err)
+	}
+	var working string
+	for n := range rt.containers {
+		working = n
+	}
+	rt.busy = []string{working, "runner-of-another-target"}
+	log, buf := jsonLog()
+	logStats(ctx, log, capacity, rt, []*targetRun{{t: s.target, scaler: s, log: log}})
+	recs := statsRecords(t, []byte(buf.String()))
+	for _, msg := range []string{"stats", "stats total"} {
+		if r := recs[msg]; r == nil || r["busy"] != 1.0 || r["idle"] != 1.0 {
+			t.Errorf("%s: %v, want one busy and one idle", msg, r)
+		}
+	}
+
+	if err := s.Scale(ctx, stats(0)); err != nil {
+		t.Fatal(err)
+	}
+	if idle, busy := s.Counts(); idle != 0 || busy != 1 || !rt.has(working) || len(c.removed) != 1 {
+		t.Fatalf("idle=%d busy=%d removed=%v, want only the idle runner retired", idle, busy, c.removed)
+	}
+}
+
+func TestLogStatsWhenTheRunnerVMDoesNotTellWhoIsBusy(t *testing.T) {
+	capacity := NewCapacity(4)
+	s, _, rt, _ := newTestScaler(t, config.Target{Repository: "o/r", ScaleSet: "a", MaxRunners: 4}, capacity)
+	ctx := context.Background()
+	if err := s.Scale(ctx, stats(2)); err != nil {
+		t.Fatal(err)
+	}
+	var started string
+	for n := range rt.containers {
+		started = n
+	}
+	msg := stats(2)
+	msg.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: started}}
+	if err := s.Scale(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	rt.busyErr = errors.New("boom")
+	log, buf := jsonLog()
+	logStats(ctx, log, capacity, rt, []*targetRun{{t: s.target, scaler: s, log: log}})
+	recs := statsRecords(t, []byte(buf.String()))
+	if r := recs["stats total"]; r == nil || r["busy"] != 1.0 || r["idle"] != 1.0 {
+		t.Errorf("stats total: %v, want the runner with a job started message busy", r)
+	}
+	warned := false
+	for _, r := range recs {
+		warned = warned || r["level"] == "WARN"
+		if r["level"] == "ERROR" {
+			t.Errorf("logged an error: %v", r)
+		}
+	}
+	if !warned {
+		t.Error("the failure was not logged")
+	}
+}
+
+func TestLogStatsAsksTheRunnerVMOnlyWhenThereAreRunners(t *testing.T) {
+	rt := newFakeRuntime()
+	logStats(context.Background(), discardLog(), NewCapacity(1), rt, nil)
+	if rt.busyCalls != 0 {
+		t.Fatalf("asked %d times with no runner", rt.busyCalls)
 	}
 }

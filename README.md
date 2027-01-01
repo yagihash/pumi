@@ -278,12 +278,16 @@ pumi logs JSON lines to the journal (`journalctl -u pumi -o cat`). These tell ho
   `exit` tells how it ended: `exited` (the runner exited by itself within `exit_timeout_seconds`), `forced` (it did not, and
   pumi stopped the container; a WARN says so), or `stopped` (pumi was stopping). Until then the runner holds its slot of
   the shared `max_runners`, but not of its target's `max_runners`: the next job of the target does not wait for it.
-- `stats`, every minute for each target: `idle` and `busy` runners, `exiting` (runners of completed jobs that pumi waits
-  for to exit), `assigned` (the jobs GitHub has assigned to the scale
-  set), `want` (`min_idle` + `assigned`, within the target's `max_runners`), and `over_target_max` (what the target's
+- `stats`, every minute for each target: `busy` runners (running a job) and `idle` ones (waiting for a job), `exiting`
+  (runners of completed jobs that pumi waits for to exit), `assigned` (the jobs GitHub has assigned to the scale set),
+  `want` (`min_idle` + `assigned`, within the target's `max_runners`), and `over_target_max` (what the target's
   `max_runners` cut off). `cap_denied` counts the times in that minute the shared `max_runners` made the target wait for a
   slot (about one for each runner that had to wait), and `cap_wait_ms` is how long in that minute it waited.
 - `stats total`, every minute: the sums of all targets, and `shared_used` and `shared_max` of the shared cap.
+
+`busy` does not wait for `job started`: before it writes the stats, pumi looks once in the Runner VM for the containers in
+which the runner has a `Runner.Worker` process, which it has only while it runs a job. If that fails, a WARN says so, and a
+runner whose `job started` has not come yet counts as `idle` in those stats (unless it was seen busy before).
 
 `job started` is not when the job started: GitHub may send it together with `job completed`. Take the start from the API:
 [`scripts/job-times.sh`](scripts/job-times.sh) shows, per `runs-on` label, how long jobs waited for a runner (`created_at`
