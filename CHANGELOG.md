@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.5.2](https://github.com/yagihash/pumi/compare/v0.5.1...v0.5.2) - 2027-01-01
+
+### Features
+- Log the peak memory and CPU time of runners when they are removed by @yagihash in https://github.com/yagihash/pumi/pull/37
+### Bug Fixes
+- Count runners with a job as busy before job started comes by @yagihash in https://github.com/yagihash/pumi/pull/35
+### Dependencies
+- chore(deps): update github actions by @renovate[bot] in https://github.com/yagihash/pumi/pull/34
+
 ## [v0.5.1](https://github.com/yagihash/pumi/compare/v0.5.0...v0.5.1) - 2026-12-24
 
 ### Bug Fixes
