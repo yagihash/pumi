@@ -77,7 +77,7 @@ const (
 	busyTimeout = 20 * time.Second
 	// A first pull of the runner image over a slow line.
 	pullTimeout = 30 * time.Minute
-	// true, image inspect, tag.
+	// true, image inspect, tag, the usage of a container.
 	briefTimeout = time.Minute
 	// waitGrace is how much longer than the timeout(1) in the VM pumi waits for podman wait to answer.
 	waitGrace = time.Minute
@@ -177,6 +177,51 @@ func (r *Runtime) Wait(ctx context.Context, name string, timeout time.Duration) 
 		return false, err
 	}
 	return true, nil
+}
+
+// Usage is what a container has used since it started.
+type Usage struct {
+	// MemoryPeak is the most memory it used at one time, in bytes.
+	MemoryPeak int64
+	CPU        time.Duration
+}
+
+// usageScript prints memory.peak and cpu.stat of the cgroup of the container $1, below $2 (/sys/fs/cgroup). Without a path,
+// it would read the cgroup of the whole VM.
+const usageScript = `p=$(podman container inspect --format '{{.State.CgroupPath}}' "$1") || exit
+case "$p" in
+/?*) exec cat "$2$p/memory.peak" "$2$p/cpu.stat" ;;
+esac
+echo "no cgroup of $1: '$p'" >&2
+exit 1`
+
+// Usage reads what the container name has used so far. It fails once the container has exited: its cgroup is gone then.
+func (r *Runtime) Usage(ctx context.Context, name string) (Usage, error) {
+	out, err := r.exec(ctx, briefTimeout, nil, "sh", "-c", usageScript, "pumi-usage", name, "/sys/fs/cgroup")
+	if err != nil {
+		return Usage{}, err
+	}
+	return parseUsage(string(out))
+}
+
+func parseUsage(out string) (Usage, error) {
+	first, stat, _ := strings.Cut(out, "\n")
+	peak, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	if err != nil {
+		return Usage{}, fmt.Errorf("unexpected memory.peak: %w", err)
+	}
+	for l := range strings.Lines(stat) {
+		v, ok := strings.CutPrefix(l, "usage_usec ")
+		if !ok {
+			continue
+		}
+		usec, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return Usage{}, fmt.Errorf("unexpected usage_usec in cpu.stat: %w", err)
+		}
+		return Usage{MemoryPeak: peak, CPU: time.Duration(usec) * time.Microsecond}, nil
+	}
+	return Usage{}, errors.New("no usage_usec in cpu.stat")
 }
 
 func (r *Runtime) List(ctx context.Context, target string) ([]string, error) {

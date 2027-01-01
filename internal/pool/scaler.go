@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,8 @@ type Runtime interface {
 	Remove(ctx context.Context, names ...string) error
 	// Wait waits up to timeout for a container to exit, and reports whether it exited (or was gone) in time.
 	Wait(ctx context.Context, name string, timeout time.Duration) (bool, error)
+	// Usage reads what a running container has used so far. It fails when the container has exited.
+	Usage(ctx context.Context, name string) (podman.Usage, error)
 	List(ctx context.Context, target string) ([]string, error)
 }
 
@@ -51,6 +54,9 @@ const (
 
 	// waitSlack is how much longer than the exit timeout pumi lets a wait take before it gives up on it.
 	waitSlack = 30 * time.Second
+	// usageTimeout bounds the reading of what a runner used. It takes a fraction of a second, and holds up the removal of
+	// the runner, and so its slot of the shared cap: pumi rather goes without the numbers than waits longer.
+	usageTimeout = 5 * time.Second
 	// goneMemory is how long Reconcile takes a container of a runner just removed for one of its own: a list taken
 	// before the removal may still hold it.
 	goneMemory = 2 * time.Minute
@@ -81,6 +87,8 @@ type Scaler struct {
 	exitTimeout time.Duration
 	// waitRetry is how long pumi waits before it tries again a wait for a runner to exit that failed.
 	waitRetry time.Duration
+	// usageTimeout is how long pumi lets the reading of what a runner used take.
+	usageTimeout time.Duration
 
 	// drainCtx ends the waits of exiting runners when the scaler shuts down.
 	drainCtx   context.Context
@@ -124,11 +132,12 @@ func NewScaler(target config.Target, runner config.Runner, scaleSetID int, clien
 	return &Scaler{
 		target: target, runner: runner, scaleSetID: scaleSetID,
 		client: client, rt: rt, store: store, capacity: capacity, log: log,
-		now:         time.Now,
-		images:      fixedImage(runner.Image),
-		exitTimeout: exitTimeout,
-		waitRetry:   5 * time.Second,
-		drainCtx:    drainCtx, stopDrains: stopDrains,
+		now:          time.Now,
+		images:       fixedImage(runner.Image),
+		exitTimeout:  exitTimeout,
+		waitRetry:    5 * time.Second,
+		usageTimeout: usageTimeout,
+		drainCtx:     drainCtx, stopDrains: stopDrains,
 		runners: map[string]*runnerInfo{},
 		exiting: map[string]*runnerInfo{},
 		gone:    map[string]time.Time{},
@@ -397,6 +406,8 @@ func (s *Scaler) drainLocked(ctx context.Context, name string) {
 }
 
 func (s *Scaler) drain(name string, r *runnerInfo, begin time.Time) {
+	// Before the wait: what the container used is gone once it exits. The job is over, so the numbers cover all of it.
+	usage := s.usageAttrs(name)
 	how := s.waitExit(name)
 	s.mu.Lock()
 	ctx := s.shutdownCtx
@@ -428,8 +439,24 @@ func (s *Scaler) drain(name string, r *runnerInfo, begin time.Time) {
 		s.gone[name] = now
 	}
 	s.capacity.Release()
-	s.log.Info("runner removed", "runner", name, "busy", r.busy, "exit", how, "retire_ms", now.Sub(begin).Milliseconds(),
-		"runners", len(s.runners), "shared_used", s.capacity.Used())
+	s.log.Info("runner removed", append([]any{"runner", name, "busy", r.busy, "exit", how, "retire_ms", now.Sub(begin).Milliseconds(),
+		"runners", len(s.runners), "shared_used", s.capacity.Used()}, usage...)...)
+}
+
+// usageAttrs returns what the runner name has used, as attributes of its "runner removed" record, or none if it cannot be
+// read: the runner may have exited already.
+func (s *Scaler) usageAttrs(name string) []any {
+	ctx, cancel := context.WithTimeout(s.drainCtx, s.usageTimeout)
+	defer cancel()
+	u, err := s.rt.Usage(ctx, name)
+	if err != nil {
+		s.log.Debug("cannot read what the runner used", "runner", name, "error", err)
+		return nil
+	}
+	return []any{
+		"mem_peak_mib", math.Round(float64(u.MemoryPeak)/(1<<20)*10) / 10,
+		"cpu_s", math.Round(u.CPU.Seconds()*100) / 100,
+	}
 }
 
 // waitExit waits up to exitTimeout for the runner name to exit, and tells how the wait ended: "exited", "forced" (it

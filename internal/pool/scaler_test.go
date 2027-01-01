@@ -89,6 +89,8 @@ type fakeRuntime struct {
 	tagged    [][2]string
 	// wait, if set, decides how a runner exits. By default, it exits at once.
 	wait func(ctx context.Context, name string) (bool, error)
+	// usage, if set, tells what a container used. By default, it cannot be read.
+	usage func(ctx context.Context, name string) (podman.Usage, error)
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -130,6 +132,16 @@ func (f *fakeRuntime) Wait(ctx context.Context, name string, _ time.Duration) (b
 	}
 	f.exit(name)
 	return true, nil
+}
+
+func (f *fakeRuntime) Usage(ctx context.Context, name string) (podman.Usage, error) {
+	f.mu.Lock()
+	usage := f.usage
+	f.mu.Unlock()
+	if usage != nil {
+		return usage(ctx, name)
+	}
+	return podman.Usage{}, errors.New("no such container")
 }
 
 // exit makes the container name exit by itself (it was started with --rm).
